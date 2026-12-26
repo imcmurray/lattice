@@ -102,7 +102,10 @@
   resume. The proof key is fixed for the lifetime of the session, so a copy of
   earlier session state still passes the resume proof; once the ratchet has
   moved on (one round trip after the copy) that copy cannot read or write later
-  messages.
+  messages. Resuming is refused once the peer's device certificate expires
+  (`lattice-net` issues them for 30 days) or a cached list revokes the device. If
+  you suspect that session state was copied, revoke that device and restart
+  `lattice-net`: kept sessions are held in memory only.
 - Keychain entries are per store directory. After the directory is moved or
   renamed, a keychain-backed store no longer finds its secrets: restore the root
   with `lattice-net import-root`, and a new device key is made.
