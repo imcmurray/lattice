@@ -43,6 +43,21 @@
   verified-endpoint table is in memory and per dialer process (a restarted
   dialer is a stranger until it authenticates once). This is not Sybil
   resistance (see DESIGN.md §6.6).
+- The `lattice-net` listener has one chat slot. A chat with an unverified peer
+  ends after an idle limit of 5 minutes without traffic (the session is kept, so
+  the peer may reconnect). While such a chat runs, newcomers are negotiated one
+  at a time and a verified one takes the slot; the busy reply goes to newcomers
+  during a verified chat, or while another newcomer is being negotiated. A
+  source or endpoint id whose pre-chat steps time out 4 times in 10 minutes is
+  banned for 5 minutes.
+- Text from the peer or the network is printed by `lattice-net` as escaped
+  output: control and bidi characters are shown as escapes, and every line
+  carries a `peer> ` or `[lattice-net] ` prefix.
+- Text typed into the `lattice-net` listener between chats is held (up to 1 MiB)
+  and sent to the next peer only if it has the same root as the last one, or if
+  there was none in this run; otherwise it is discarded. A line still being
+  typed when a new peer connects goes to the peer connected when Enter is
+  pressed.
 - The `lattice-net` listen ticket (v3) is a compact, **unsigned** bearer token:
   the listener's iroh address plus its root and device PeerIds, small enough for
   a QR code. It grants reachability: anyone holding it can try to connect. It
@@ -73,6 +88,13 @@
   tickets carry no list. Until then a revoked device is accepted; the 30-day
   certificate lifetime bounds that window. A higher-seq list from the root can
   un-revoke a device; the root is the authority.
+- The revocation cache holds lists for 256 roots plus our own. When it is full,
+  a new root evicts the least recently used list whose root is not in
+  `known_peers` (on disk: badly named files first, then the oldest file).
+  Evicting a stranger's list forgets its revocations until the list is learned
+  again. A peer whose list cannot be stored (cache full of known roots,
+  unreadable `known_peers`, or a failed write) is refused. A running listener
+  reloads `revocation.bin` before each negotiation.
 - Resuming a kept session in `lattice-net` requires a mutual HMAC proof bound to
   that session's secret and the channel binding (`lattice-resume-v2`). Anyone
   holding the current session state (for example a compromised device) can still

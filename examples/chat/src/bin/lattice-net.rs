@@ -30,7 +30,8 @@
 //! 7 days of expiry while the root is in the store). Handshakes are signed with
 //! the device key. The root is only needed to issue/renew certs and revocation
 //! lists, and can be removed from the store with `forget-root` (restore it with
-//! `import-root`, which reads the phrase from stdin). Peers prove
+//! `import-root`, which prompts for the phrase without echo on a terminal and
+//! otherwise reads it from stdin). Peers prove
 //! device → root → (not revoked) on the wire, and users compare the peer's
 //! **root** fingerprint out of band.
 //!
@@ -39,6 +40,19 @@
 //! list per root and enforce it on fresh handshakes *and on resume*. Propagation
 //! is lazy: a peer learns a list only when it next talks to a non-revoked
 //! device of that root (which sends it in its auth bundle / listener hello).
+//! The cache holds `MAX_CACHED_ROOTS` (256) roots besides our own. A new root
+//! evicts the least recently used one that is not in `known_peers`; an evicted
+//! root's revocations are forgotten until its list is learned again. A peer
+//! whose list cannot be stored is refused. A running `listen` or `connect`
+//! picks up a newer `revocation.bin` before its next negotiation.
+//!
+//! **Terminal output.** Text that may hold peer or network content is printed
+//! with control and bidi characters escaped and a prefix (`peer> ` or
+//! `[lattice-net] `) on every line.
+//!
+//! **Input between chats.** The listener keeps reading stdin while it waits (up
+//! to `MAX_HELD_INPUT_BYTES`). Held lines go to the next peer if it has the
+//! same root as the last one (or there was none); otherwise they are discarded.
 //!
 //! **Ticket v3** is compact and unsigned: the iroh address plus the listener's
 //! root and device PeerIds (small enough for a QR code). It is an out-of-band
@@ -64,16 +78,23 @@
 //! cannot stall the listener. Finishing an inbound QUIC connection (handshake
 //! plus the first stream) is limited to 15 s too. A separate acceptor task only
 //! takes incoming connections and keeps accepting while a chat runs; each one
-//! finishes in its own task, with at most 8 pending accepts at a time. Any
-//! connection that arrives while a chat (or negotiation) is in progress gets a
-//! one-byte "busy" reply and is dropped, with at most 8 busy replies at a
-//! time. Excess connections beyond either limit are dropped immediately. A
-//! dialer treats a busy reply as a failed attempt and retries with backoff.
+//! finishes in its own task, with at most 8 pending accepts at a time. A
+//! connection that arrives during a verified chat, or while another one is
+//! being negotiated, gets a one-byte "busy" reply and is dropped, with at most
+//! 8 busy replies at a time. Excess connections beyond either limit are dropped
+//! immediately. A dialer treats a busy reply as a failed attempt and retries
+//! with backoff.
+//!
+//! **The chat slot.** During a chat with an unverified peer, newcomers are
+//! negotiated one at a time; one with a trusted root takes the slot and the
+//! old session is kept for resume. Such a chat also ends after
+//! `UNVERIFIED_IDLE_TIMEOUT` (5 minutes) without traffic.
 //!
 //! **Flood limits** (`flood.rs`, DESIGN.md §6.6). Before any task is spawned the
 //! acceptor applies, per attempt: a per-source token bucket (IPv4 /32, IPv6 /64;
 //! relayed attempts share one bucket and are never source-banned), a temporary
-//! source ban after repeated failures, a global accept-rate cap, and a free
+//! source ban after repeated failures (or `MAX_STALLS_BEFORE_BAN` timed-out
+//! steps within `STALL_WINDOW`), a global accept-rate cap, and a free
 //! pending-accept slot. Of the 8 slots, `RESERVED_VERIFIED_SLOTS` are only kept
 //! past the handshake by endpoint ids that recently authenticated with a
 //! verified root. After the handshake, per-endpoint-id buckets and bans apply.
@@ -83,7 +104,9 @@
 //! Identity hiding is absent: the listener's identities and the dialer's device
 //! identity are sent in the clear (the auth bundles are encrypted).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -94,10 +117,12 @@ use lattice::prelude::*;
 use lattice::session::{resume_nonce, ResumeRole};
 use lattice::transport::{
     encode_ticket, parse_ticket, read_frame, write_frame, IncomingConn, IncomingSource, IrohConn,
-    IrohTransport,
+    IrohTransport, RecvStream, SendStream,
 };
-use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines, Stdin};
 use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 // `src/bin/lattice-net/flood.rs`: pure limiter, std only. (`#[path]` because a
 // crate-root file resolves `mod x;` next to itself, not in a `lattice-net/` dir.)
@@ -138,6 +163,15 @@ const MAX_LISTENER_HELLO_LEN: usize = 60 * 1024;
 const MAX_AUTH_BUNDLE_LEN: usize = 60 * 1024;
 /// Bound on the in-memory revocation cache (== `storage::MAX_PEER_REVOCATIONS`).
 const MAX_CACHED_ROOTS: usize = 256;
+/// Error text for a peer whose revocation list does not fit in the cache.
+const UNSTORED_LIST: &str = "peer chain: the revocation list could not be stored";
+/// A listener chat with an unverified peer ends after this long without traffic.
+const UNVERIFIED_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Stalls (timed-out pre-chat steps) within `STALL_WINDOW` that start a ban.
+const MAX_STALLS_BEFORE_BAN: u32 = 4;
+const STALL_WINDOW: Duration = Duration::from_secs(600);
+/// Longest wait for a busy reply to leave before its connection is dropped.
+const BUSY_FLUSH: Duration = Duration::from_millis(250);
 /// Marker in wire-version errors; the dialer does not retry these.
 const VERSION_ERR_MARK: &str = "wire version";
 /// Upper bound on every pre-chat step (preamble, hello, resume
@@ -200,24 +234,188 @@ have the recovery phrase backed up first. Rerun with `lattice-net forget-root --
 
 const NO_ROOT_HELP: &str =
     "the root is not in this store; restore it with `lattice-net import-root` \
-     (the recovery phrase is read from stdin)";
+     (the recovery phrase is prompted for on a terminal, otherwise read from stdin)";
 
-type StdinLines = Lines<BufReader<Stdin>>;
+type StdinInput = Input<BufReader<Stdin>>;
 
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
-        eprintln!("[lattice-net] error: {e}");
+        note(&format!("error: {e}"));
         std::process::exit(1);
     }
 }
 
+const LOG_PREFIX: &str = "[lattice-net] ";
+const PEER_PREFIX: &str = "peer> ";
+
+/// Control characters (C0, DEL, C1), bidi controls and line separators.
+fn needs_escape(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// The one function for text that may hold peer or network content.
+/// Splits on '\n'; each piece is escaped and gets `prefix`; joined with '\n',
+/// no trailing newline.
+fn terminal_lines(prefix: &str, text: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + text.len());
+    for (i, piece) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(prefix);
+        for c in piece.chars() {
+            if needs_escape(c) {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// One `eprintln!` of `terminal_lines(LOG_PREFIX, text)`.
+fn note(text: &str) {
+    eprintln!("{}", terminal_lines(LOG_PREFIX, text));
+}
+
+/// Max bytes of input held while no chat is running.
+const MAX_HELD_INPUT_BYTES: usize = 1024 * 1024;
+/// How long `Input::settle` waits for a further line to count as readable.
+const SETTLE_GRACE: Duration = Duration::from_millis(20);
+/// Upper bound on one `Input::settle`, for input that never pauses.
+const SETTLE_LIMIT: Duration = Duration::from_millis(500);
+
+/// Line input that keeps being read between chats.
+struct Input<R> {
+    lines: Lines<R>,
+    held: VecDeque<String>,
+    /// Bytes in `held`, counting one per line for its newline.
+    held_bytes: usize,
+    eof: bool,
+    overflow: bool,
+}
+
+impl<R: AsyncBufRead + Unpin> Input<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            lines: reader.lines(),
+            held: VecDeque::new(),
+            held_bytes: 0,
+            eof: false,
+            overflow: false,
+        }
+    }
+
+    /// The next line from the reader; `None` at end of input. Skips lines that
+    /// are not UTF-8; any other error is returned once and ends the input.
+    /// Cancel-safe.
+    async fn read(&mut self) -> std::io::Result<Option<String>> {
+        while !self.eof {
+            match self.lines.next_line().await {
+                Ok(Some(line)) => return Ok(Some(line)),
+                Ok(None) => self.eof = true,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    note("skipped a line of input that is not valid UTF-8");
+                }
+                Err(e) => {
+                    self.eof = true;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn hold(&mut self, read: std::io::Result<Option<String>>) {
+        match read {
+            Ok(Some(line)) => {
+                let size = line.len() + 1;
+                if !self.overflow && self.held_bytes + size <= MAX_HELD_INPUT_BYTES {
+                    self.held_bytes += size;
+                    self.held.push_back(line);
+                    return;
+                }
+                if !self.overflow {
+                    note("too much input is waiting for a chat — dropping further lines");
+                }
+                // Stays set until the buffer is emptied.
+                self.overflow = !self.held.is_empty();
+            }
+            Ok(None) => {}
+            Err(e) => note(&format!("stdin: {e}")),
+        }
+    }
+
+    /// Drive `fut` to completion while reading lines into the held buffer.
+    async fn hold_while<F: Future>(&mut self, fut: F) -> F::Output {
+        tokio::pin!(fut);
+        while !self.eof {
+            tokio::select! {
+                biased;
+                out = &mut fut => return out,
+                read = self.read() => self.hold(read),
+            }
+        }
+        fut.await
+    }
+
+    /// Take in lines that are already readable, then discard all held lines iff
+    /// `last` is `Some` and differs from `next`. Returns how many were discarded.
+    async fn settle(&mut self, last: Option<&PeerId>, next: &PeerId) -> usize {
+        let end = Instant::now() + SETTLE_LIMIT;
+        while !self.eof && Instant::now() < end {
+            // Unconstrained: the task budget must not end the draining early.
+            let read =
+                tokio::task::unconstrained(tokio::time::timeout(SETTLE_GRACE, self.read())).await;
+            match read {
+                Ok(read) => self.hold(read),
+                Err(_) => break,
+            }
+        }
+        if last.is_none_or(|last| last == next) {
+            return 0;
+        }
+        let discarded = self.held.len();
+        self.held.clear();
+        self.held_bytes = 0;
+        self.overflow = false;
+        discarded
+    }
+
+    /// Held lines first, then new ones; `None` at end of input. Cancel-safe.
+    async fn next(&mut self) -> std::io::Result<Option<String>> {
+        if let Some(line) = self.held.pop_front() {
+            self.held_bytes -= line.len() + 1;
+            if self.held.is_empty() {
+                self.overflow = false;
+            }
+            return Ok(Some(line));
+        }
+        self.read().await
+    }
+}
+
 /// What ended a chat session — tells the reconnect loop what to do next.
-enum Outcome {
+#[derive(Debug)]
+enum Outcome<T> {
     /// The peer's connection dropped — reconnect.
     PeerDisconnected,
     /// Local stdin closed (EOF / Ctrl-D) — exit.
     LocalClosed,
+    /// Nothing was received or sent within the idle limit.
+    Idle,
+    /// The interrupt future resolved.
+    Interrupted(T),
 }
 
 /// A parsed command line.
@@ -353,13 +551,15 @@ fn report_peer_trust(
     let known = match store.load_known_peers() {
         Ok(k) => k,
         Err(e) => {
-            eprintln!("[lattice-net] warning: cannot read known_peers ({e}) — treating peers as unverified");
+            note(&format!(
+                "warning: cannot read known_peers ({e}) — treating peers as unverified"
+            ));
             Vec::new()
         }
     };
     let verified = known.contains(&peer_id) || peer_id == own_root.peer_id();
     if let Err(e) = store.note_seen_peer(&peer_id) {
-        eprintln!("[lattice-net] warning: cannot record seen peer: {e}");
+        note(&format!("warning: cannot record seen peer: {e}"));
     }
     for line in trust_lines(own_root, peer_root, verified) {
         eprintln!("{line}");
@@ -624,49 +824,137 @@ struct KeptPeer {
     auth: PeerAuth,
 }
 
-/// Bounded per-root cache of the highest-seq verified revocation list.
+/// A cached list and the tick of its last use.
+struct CachedList {
+    list: RevocationList,
+    used: u64,
+}
+
+/// Bounded per-root cache of the highest-seq verified revocation list:
+/// `MAX_CACHED_ROOTS` roots besides our own, whose list always fits. A new root
+/// takes the place of the least recently used root that is not in
+/// `known_peers`.
 struct RevocationCache {
-    lists: HashMap<PeerId, RevocationList>,
+    lists: HashMap<PeerId, CachedList>,
+    tick: u64,
+    own: Option<PeerId>,
+    /// `None` = `known_peers` is unreadable: nothing may be evicted.
+    known: Option<HashSet<PeerId>>,
     /// Roots whose entry changed since the last `take_dirty` (to persist).
     dirty: Vec<PeerId>,
+    /// Roots dropped since the last `take_evicted` (to remove from disk).
+    evicted: Vec<PeerId>,
 }
 
 impl RevocationCache {
     fn new() -> Self {
         Self {
             lists: HashMap::new(),
+            tick: 0,
+            own: None,
+            known: Some(HashSet::new()),
             dirty: Vec::new(),
+            evicted: Vec::new(),
         }
+    }
+
+    fn set_own(&mut self, root: PeerId) {
+        self.own = Some(root);
+    }
+
+    fn set_known(&mut self, known: Option<Vec<PeerId>>) {
+        self.known = known.map(|k| k.into_iter().collect());
+    }
+
+    /// Our own root, or a root in a readable `known_peers`.
+    fn trusts(&self, root: &PeerId) -> bool {
+        self.own.as_ref() == Some(root) || self.known.as_ref().is_some_and(|k| k.contains(root))
     }
 
     fn get(&self, root: &PeerId) -> Option<&RevocationList> {
-        self.lists.get(root)
+        self.lists.get(root).map(|c| &c.list)
     }
 
-    /// Store if no list for that root yet (and below `MAX_CACHED_ROOTS`) or if
-    /// `list` supersedes the cached one. Returns true iff stored. The caller
-    /// must only pass lists already verified under their root.
+    /// Store if `list` is for a new root that fits (possibly by evicting one)
+    /// or supersedes the cached one. Returns true iff stored. The caller must
+    /// only pass lists already verified under their root.
     fn observe(&mut self, list: RevocationList) -> bool {
         let root = list.root().clone();
-        let store = match self.lists.get(&root) {
-            Some(cached) => list.supersedes(cached),
-            None => self.lists.len() < MAX_CACHED_ROOTS,
-        };
-        if store {
-            self.lists.insert(root.clone(), list);
-            if !self.dirty.contains(&root) {
-                self.dirty.push(root);
+        let stored = self.observe_stored(list);
+        if stored && !self.dirty.contains(&root) {
+            self.dirty.push(root);
+        }
+        stored
+    }
+
+    /// Like `observe` for a list that came from disk: not marked dirty.
+    fn observe_stored(&mut self, list: RevocationList) -> bool {
+        let root = list.root().clone();
+        if let Some(cached) = self.lists.get(&root) {
+            let newer = list.supersedes(&cached.list);
+            self.touch(&root);
+            if !newer {
+                return false;
+            }
+        } else if self.own.as_ref() != Some(&root) {
+            let own_cached = self
+                .own
+                .as_ref()
+                .is_some_and(|o| self.lists.contains_key(o));
+            if self.lists.len() - usize::from(own_cached) >= MAX_CACHED_ROOTS && !self.evict_one() {
+                return false;
             }
         }
-        store
+        self.tick += 1;
+        self.evicted.retain(|r| *r != root);
+        self.lists.insert(
+            root,
+            CachedList {
+                list,
+                used: self.tick,
+            },
+        );
+        true
+    }
+
+    /// Drop the least recently used list that may be dropped, if any.
+    fn evict_one(&mut self) -> bool {
+        let Some(known) = &self.known else {
+            return false;
+        };
+        let victim = self
+            .lists
+            .iter()
+            .filter(|(root, _)| self.own.as_ref() != Some(*root) && !known.contains(*root))
+            .min_by_key(|(_, c)| c.used)
+            .map(|(root, _)| root.clone());
+        let Some(victim) = victim else {
+            return false;
+        };
+        self.lists.remove(&victim);
+        self.dirty.retain(|r| *r != victim);
+        self.evicted.push(victim);
+        true
+    }
+
+    /// Refresh the last-used tick if cached.
+    fn touch(&mut self, root: &PeerId) {
+        if let Some(c) = self.lists.get_mut(root) {
+            self.tick += 1;
+            c.used = self.tick;
+        }
     }
 
     fn revokes(&self, root: &PeerId, device: &PeerId) -> bool {
-        self.lists.get(root).is_some_and(|l| l.is_revoked(device))
+        self.get(root).is_some_and(|l| l.is_revoked(device))
     }
 
     fn take_dirty(&mut self) -> Vec<PeerId> {
         std::mem::take(&mut self.dirty)
+    }
+
+    fn take_evicted(&mut self) -> Vec<PeerId> {
+        std::mem::take(&mut self.evicted)
     }
 }
 
@@ -778,7 +1066,11 @@ fn verify_peer_chain(
     }
     if let Some(l) = &b.revocation {
         cache.observe(l.clone());
+        if cache.get(&root_id).map(RevocationList::seq) < Some(l.seq()) {
+            return Err(Error::Verify(UNSTORED_LIST.into()));
+        }
     }
+    cache.touch(&root_id);
     Ok(PeerAuth {
         root: b.root.clone(),
         device: peer_device.clone(),
@@ -907,9 +1199,11 @@ fn startup(
 
     let root_id = loaded.root.peer_id();
     let mut cache = RevocationCache::new();
+    cache.set_own(root_id.clone());
+    load_known(store, &mut cache);
     if let Some(own) = store.load_revocation()? {
         if own.verify(&loaded.root) {
-            cache.observe(own);
+            cache.observe_stored(own);
         } else {
             eprintln!(
                 "[lattice-net] warning: ignoring revocation.bin (does not verify under this root)"
@@ -917,9 +1211,10 @@ fn startup(
         }
     }
     for l in store.load_peer_revocations()? {
-        cache.observe(l);
+        cache.observe_stored(l);
     }
-    let _ = cache.take_dirty(); // everything observed here came from disk
+    // Anything evicted while loading also leaves the disk.
+    persist_cache(store, &mut cache);
     let revocation = cache.get(&root_id).cloned();
     let creds = DeviceCreds {
         device: loaded.keypair,
@@ -977,13 +1272,62 @@ fn maintain_cert(store: &IdentityStore, creds: &mut DeviceCreds, now: u64) -> Re
     }
 }
 
-/// Write cache entries that changed during negotiation. Failures are warnings.
-fn persist_cache(store: &IdentityStore, cache: &mut RevocationCache) {
+/// Removes files of evicted roots, then writes dirty lists. Returns the roots
+/// whose list could not be written; those stay dirty and are retried on the
+/// next call.
+fn persist_cache(store: &IdentityStore, cache: &mut RevocationCache) -> Vec<PeerId> {
+    for root in cache.take_evicted() {
+        if let Err(e) = store.remove_peer_revocation(&root) {
+            note(&format!("warning: could not remove an evicted revocation list: {e}"));
+        }
+    }
+    let mut unstored = Vec::new();
     for root in cache.take_dirty() {
         if let Some(l) = cache.get(&root) {
             if let Err(e) = store.store_peer_revocation(l) {
-                eprintln!("[lattice-net] warning: could not persist a revocation list: {e}");
+                note(&format!("warning: could not persist a revocation list: {e}"));
+                unstored.push(root);
             }
+        }
+    }
+    cache.dirty = unstored.clone();
+    unstored
+}
+
+/// Re-reads `known_peers` and `revocation.bin`; sets `me.revocation` to the
+/// cached own list.
+fn refresh_from_store(store: &IdentityStore, me: &mut DeviceCreds, cache: &mut RevocationCache) {
+    load_known(store, cache);
+    let root = me.root.peer_id();
+    match store.load_revocation() {
+        Ok(Some(own)) => {
+            // Compare before verifying: an unchanged file costs no signature check.
+            let unchanged = *own.root() == root
+                && cache
+                    .get(&root)
+                    .is_some_and(|cached| !own.supersedes(cached));
+            if !unchanged {
+                if own.verify(&me.root) {
+                    cache.observe_stored(own);
+                } else {
+                    note("warning: ignoring revocation.bin (does not verify under this root)");
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => note(&format!("warning: cannot read revocation.bin: {e}")),
+    }
+    me.revocation = cache.get(&root).cloned();
+}
+
+/// Give the cache the current `known_peers`; unreadable means none are known
+/// and nothing may be evicted.
+fn load_known(store: &IdentityStore, cache: &mut RevocationCache) {
+    match store.load_known_peers() {
+        Ok(known) => cache.set_known(Some(known)),
+        Err(e) => {
+            note(&format!("warning: cannot read known_peers: {e}"));
+            cache.set_known(None);
         }
     }
 }
@@ -1095,10 +1439,10 @@ async fn run() -> Result<()> {
                 format_date(creds.cert.not_after()),
             );
             // Read stdin once and reuse it across reconnects (typed input isn't lost).
-            let lines = BufReader::new(tokio::io::stdin()).lines();
+            let input = Input::new(BufReader::new(tokio::io::stdin()));
             match cmd {
-                Command::Listen => listen(creds, cache, store, lines).await,
-                Command::Connect(ticket) => connect(creds, cache, store, ticket, lines).await,
+                Command::Listen => listen(creds, cache, store, input).await,
+                Command::Connect(ticket) => connect(creds, cache, store, ticket, input).await,
                 _ => Ok(()),
             }
         }
@@ -1121,15 +1465,67 @@ fn next_revocation_seq(prev: Option<u64>) -> Result<u64> {
     }
 }
 
-/// `import-root`: read the phrase from stdin (never echoed or logged), restore
-/// the root, and provision a device if the store has none.
+/// Longest accepted recovery phrase line, in bytes.
+const MAX_PHRASE_LEN: usize = 4096;
+
+/// The recovery phrase: `prompt` is used iff `is_tty`, otherwise the first line
+/// of `piped`. Surrounding whitespace is ignored. No error contains the input.
+fn read_phrase(
+    is_tty: bool,
+    prompt: impl FnOnce() -> std::io::Result<String>,
+    piped: impl std::io::BufRead,
+) -> Result<Zeroizing<String>> {
+    use std::io::BufRead as _;
+    let failed = |e: std::io::Error| Error::Other(format!("read recovery phrase: {e}"));
+    let too_long = || {
+        Error::Other(format!(
+            "the recovery phrase is longer than {MAX_PHRASE_LEN} bytes"
+        ))
+    };
+    let raw: Zeroizing<Vec<u8>> = if is_tty {
+        Zeroizing::new(prompt().map_err(failed)?.into_bytes())
+    } else {
+        // Allocated once: the read limit (room for CRLF) is within capacity.
+        let limit = MAX_PHRASE_LEN + 2;
+        let mut buf = Zeroizing::new(Vec::with_capacity(limit));
+        piped
+            .take(limit as u64)
+            .read_until(b'\n', &mut buf)
+            .map_err(failed)?;
+        // The limit cut the line short.
+        if buf.len() == limit && buf.last() != Some(&b'\n') {
+            return Err(too_long());
+        }
+        buf
+    };
+    let mut line: &[u8] = &raw;
+    while let [rest @ .., b'\n' | b'\r'] = line {
+        line = rest;
+    }
+    if line.len() > MAX_PHRASE_LEN {
+        return Err(too_long());
+    }
+    let phrase = std::str::from_utf8(line)
+        .map_err(|_| Error::Other("the recovery phrase is not valid UTF-8".into()))?
+        .trim();
+    if phrase.is_empty() {
+        return Err(Error::Other("no recovery phrase was given".into()));
+    }
+    Ok(Zeroizing::new(phrase.to_string()))
+}
+
+/// `import-root`: read the phrase (prompted without echo on a terminal, else
+/// from stdin; never logged), restore the root, and provision a device if the
+/// store has none.
 fn import_root_cmd(now: u64) -> Result<()> {
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| Error::Other(format!("read stdin: {e}")))?;
+    let stdin = std::io::stdin();
+    let phrase = read_phrase(
+        stdin.is_terminal(),
+        || rpassword::prompt_password("Recovery phrase: "),
+        stdin.lock(),
+    )?;
     let store = IdentityStore::open_default();
-    let loaded = store.import_root(CryptoSuite::Hybrid, line.trim())?;
+    let loaded = store.import_root(CryptoSuite::Hybrid, &phrase)?;
     if store.load_device(CryptoSuite::Hybrid)?.is_none() {
         let not_after = now + DEVICE_CERT_LIFETIME.as_secs();
         store.provision_device(&loaded.keypair, CryptoSuite::Hybrid, not_after)?;
@@ -1145,13 +1541,141 @@ fn import_root_cmd(now: u64) -> Result<()> {
     Ok(())
 }
 
+/// Which newcomers the listener takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// The chat slot is free.
+    AnyPeer,
+    /// An unverified chat is running: only a trusted root may replace it.
+    VerifiedOnly,
+}
+
+/// What the accept channel carries.
+struct Inbound<C> {
+    conn: C,
+    src: SourceKey,
+    remote_ep: [u8; 32],
+}
+
+/// A negotiated peer.
+struct Admitted<C: Connection> {
+    auth: PeerAuth,
+    sess: ConnectedSession<C>,
+    verified: bool,
+}
+
+/// Owns one successful `ChatGate::try_claim`; releases the gate on drop.
+struct Claim(Arc<ChatGate>);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// Everything the listen loop needs to negotiate.
+struct Listener {
+    me: DeviceCreds,
+    cache: RevocationCache,
+    store: IdentityStore,
+    sessions: KeptSessions,
+    guard: Arc<std::sync::Mutex<ListenGuard>>,
+    own_ep: [u8; 32],
+    limit: Duration,
+}
+
+impl Listener {
+    /// `refresh_from_store`, bounded negotiation, `persist_cache`, refusal
+    /// check, flood accounting, `report_peer_trust`. `None` = not admitted
+    /// (already reported).
+    async fn negotiate<C: Connection>(
+        &mut self,
+        inbound: Inbound<C>,
+        rule: Admission,
+    ) -> Option<Admitted<C>> {
+        let Inbound {
+            conn,
+            src,
+            remote_ep,
+        } = inbound;
+        refresh_from_store(&self.store, &mut self.me, &mut self.cache);
+        let binding = channel_binding(&remote_ep, &self.own_ep);
+        let accepted = negotiate_accept(
+            conn,
+            &self.me,
+            &mut self.sessions,
+            &binding,
+            now_secs(),
+            &mut self.cache,
+            self.limit,
+            rule,
+        )
+        .await;
+        let unstored = persist_cache(&self.store, &mut self.cache);
+        let (auth, sess) = match accepted {
+            Ok(Some(x)) => x,
+            Ok(None) => {
+                note("a peer that is not verified was turned away");
+                return None;
+            }
+            Err(e) => {
+                note(&format!("negotiation failed: {e} — still listening"));
+                match e {
+                    StepError::Stalled(_) => {
+                        lock_guard(&self.guard).record_stall(&src, Some(&remote_ep))
+                    }
+                    // A full revocation cache is our fault, not the peer's.
+                    StepError::Failed(Error::Verify(m)) if m == UNSTORED_LIST => {}
+                    StepError::Failed(_) => {
+                        lock_guard(&self.guard).record_failure(&src, Some(&remote_ep))
+                    }
+                }
+                return None;
+            }
+        };
+        if unstored.contains(&auth.root.peer_id()) {
+            note("refusing this peer: its revocation list could not be stored");
+            return None;
+        }
+        let verified = report_peer_trust(&self.store, &self.me.root, &auth.root);
+        lock_guard(&self.guard).record_success(
+            &src,
+            &remote_ep,
+            verified.then(|| auth.root.peer_id()),
+        );
+        Some(Admitted {
+            auth,
+            sess,
+            verified,
+        })
+    }
+
+    /// Take newcomers from `rx` one at a time until one is admitted under
+    /// `VerifiedOnly`. Never resolves if the channel is closed.
+    async fn next_challenger<C: Connection>(
+        &mut self,
+        rx: &mut tokio::sync::mpsc::Receiver<Inbound<C>>,
+        gate: &Arc<ChatGate>,
+    ) -> (Admitted<C>, Claim) {
+        loop {
+            let Some(inbound) = rx.recv().await else {
+                return std::future::pending().await;
+            };
+            let claim = Claim(gate.clone());
+            if let Some(admitted) = self.negotiate(inbound, Admission::VerifiedOnly).await {
+                return (admitted, claim);
+            }
+        }
+    }
+}
+
 /// Listener loop: accept connections, negotiate resume-vs-fresh, chat, and keep
 /// each peer's `SecureSession` so a reconnect can resume without re-handshaking.
 async fn listen(
     me: DeviceCreds,
-    mut cache: RevocationCache,
+    cache: RevocationCache,
     store: IdentityStore,
-    mut lines: StdinLines,
+    mut input: StdinInput,
 ) -> Result<()> {
     let t = IrohTransport::bind().await?;
     eprintln!("[lattice-net] coming online (contacting relay)...");
@@ -1179,7 +1703,7 @@ async fn listen(
     let guard: Arc<std::sync::Mutex<ListenGuard>> = Arc::new(std::sync::Mutex::new(
         flood::FloodGuard::new(flood::MonotonicClock::new(), listener_limits()),
     ));
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<(IrohConn, SourceKey)>(1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Inbound<IrohConn>>(1);
     let acceptor = {
         let t = t.clone();
         let gate = gate.clone();
@@ -1189,7 +1713,7 @@ async fn listen(
                 let incoming = match t.accept_incoming().await {
                     Ok(i) => i,
                     Err(e) => {
-                        eprintln!("[lattice-net] accept failed: {e} — no longer accepting");
+                        note(&format!("accept failed: {e} — no longer accepting"));
                         break;
                     }
                 };
@@ -1208,58 +1732,103 @@ async fn listen(
         })
     };
 
-    let mut sessions: KeptSessions = KeptSessions::new();
+    let mut listener = Listener {
+        me,
+        cache,
+        store,
+        sessions: KeptSessions::new(),
+        guard,
+        own_ep: t.endpoint_id_bytes(),
+        limit: NEGOTIATION_TIMEOUT,
+    };
+    // Root of the last peer whose chat started.
+    let mut last_peer: Option<PeerId> = None;
+    // A verified newcomer that ended the previous chat.
+    let mut waiting: Option<(Admitted<IrohConn>, Claim)> = None;
     loop {
-        eprintln!("[lattice-net] waiting for a peer to connect...");
-        let Some((conn, src)) = rx.recv().await else {
-            break; // acceptor ended
+        let (admitted, claim) = match waiting.take() {
+            Some(next) => next,
+            None => {
+                eprintln!("[lattice-net] waiting for a peer to connect...");
+                let Some(inbound) = input.hold_while(rx.recv()).await else {
+                    break; // acceptor ended
+                };
+                let claim = Claim(gate.clone());
+                let negotiation = listener.negotiate(inbound, Admission::AnyPeer);
+                let Some(admitted) = input.hold_while(negotiation).await else {
+                    continue;
+                };
+                (admitted, claim)
+            }
         };
-        let remote_ep = conn.remote_endpoint_id();
-        let binding = channel_binding(&remote_ep, &t.endpoint_id_bytes());
-        let limit = NEGOTIATION_TIMEOUT;
-        let accepted = negotiate_accept(
-            conn,
-            &me,
-            &mut sessions,
-            &binding,
-            now_secs(),
-            &mut cache,
-            limit,
-        )
-        .await;
-        persist_cache(&store, &mut cache);
-        let (auth, sess) = match accepted {
+        let Admitted {
+            auth,
+            sess,
+            verified,
+        } = admitted;
+        let root = auth.root.peer_id();
+        let discarded = input.settle(last_peer.as_ref(), &root).await;
+        if discarded > 0 {
+            note(&format!(
+                "discarded {discarded} line(s) typed before this peer connected: \
+                 the last chat was with a different peer"
+            ));
+        }
+        last_peer = Some(root);
+        // An unverified chat gives up the gate, so a verified peer can get in.
+        let claim = verified.then_some(claim);
+        let challenger = async {
+            if verified {
+                std::future::pending().await
+            } else {
+                listener.next_challenger(&mut rx, &gate).await
+            }
+        };
+        let idle = (!verified).then_some(UNVERIFIED_IDLE_TIMEOUT);
+        let ended = chat(sess, &mut input, idle, challenger).await;
+        drop(claim);
+        // A newcomer's negotiation may have been dropped with the chat.
+        persist_cache(&listener.store, &mut listener.cache);
+        let (outcome, recovered) = match ended {
             Ok(x) => x,
             Err(e) => {
-                eprintln!("[lattice-net] negotiation failed: {e} — still listening");
-                lock_guard(&guard).record_failure(&src, Some(&remote_ep));
-                gate.release();
+                note(&format!("session error: {e} — back to listening"));
                 continue;
             }
         };
-        let verified = report_peer_trust(&store, &me.root, &auth.root);
-        lock_guard(&guard).record_success(&src, &remote_ep, verified.then(|| auth.root.peer_id()));
-        match chat(sess, &mut lines).await {
-            Ok((Outcome::LocalClosed, _)) => {
+        match outcome {
+            Outcome::LocalClosed => {
                 eprintln!("[lattice-net] input closed — exiting");
                 break;
             }
-            Ok((Outcome::PeerDisconnected, recovered)) => {
-                if let Some(session) = recovered {
-                    // keep for a future resume (least recently used are evicted)
-                    let evicted =
-                        sessions.insert(auth.device.peer_id(), KeptPeer { session, auth });
-                    if !evicted.is_empty() {
-                        eprintln!(
-                            "[lattice-net] kept-session limit reached — dropped the least recently used session"
-                        );
-                    }
-                }
+            Outcome::PeerDisconnected => {
                 eprintln!("[lattice-net] peer disconnected — back to listening (session kept)");
             }
-            Err(e) => eprintln!("[lattice-net] session error: {e} — back to listening"),
+            Outcome::Idle => {
+                note(&format!(
+                    "unverified peer idle for {}s — chat ended (session kept)",
+                    UNVERIFIED_IDLE_TIMEOUT.as_secs()
+                ));
+            }
+            Outcome::Interrupted(next) => {
+                eprintln!(
+                    "[lattice-net] a verified peer connected — ending the unverified chat \
+                     (session kept)"
+                );
+                waiting = Some(next);
+            }
         }
-        gate.release();
+        if let Some(session) = recovered {
+            // keep for a future resume (least recently used are evicted)
+            let evicted = listener
+                .sessions
+                .insert(auth.device.peer_id(), KeptPeer { session, auth });
+            if !evicted.is_empty() {
+                eprintln!(
+                    "[lattice-net] kept-session limit reached — dropped the least recently used session"
+                );
+            }
+        }
     }
     acceptor.abort();
     Ok(())
@@ -1324,6 +1893,11 @@ fn listener_limits() -> flood::Limits {
             window: FAILURE_WINDOW,
             ban_for: BAN_DURATION,
         },
+        stall: flood::BanParams {
+            max_failures: MAX_STALLS_BEFORE_BAN,
+            window: STALL_WINDOW,
+            ban_for: BAN_DURATION,
+        },
         max_sources: MAX_TRACKED_SOURCES,
         max_endpoints: MAX_TRACKED_ENDPOINTS,
         max_verified: MAX_VERIFIED_ENDPOINTS,
@@ -1385,7 +1959,7 @@ async fn accept_task(
     src: SourceKey,
     guard: Arc<std::sync::Mutex<ListenGuard>>,
     gate: Arc<ChatGate>,
-    tx: tokio::sync::mpsc::Sender<(IrohConn, SourceKey)>,
+    tx: tokio::sync::mpsc::Sender<Inbound<IrohConn>>,
     busy: Arc<tokio::sync::Semaphore>,
 ) {
     let limit = match slot.kind() {
@@ -1394,8 +1968,11 @@ async fn accept_task(
     };
     let conn = match accept_within(limit, incoming.finish()).await {
         Ok(c) => c,
-        Err(_) => {
-            lock_guard(&guard).record_failure(&src, None);
+        Err(e) => {
+            match e {
+                StepError::Stalled(_) => lock_guard(&guard).record_stall(&src, None),
+                StepError::Failed(_) => lock_guard(&guard).record_failure(&src, None),
+            }
             note_drop(&guard, flood::DropReason::Failed);
             return;
         }
@@ -1415,8 +1992,13 @@ async fn accept_task(
     };
     // Not under the timeout: a timeout between claiming the gate and sending
     // would leave the gate claimed forever.
-    let _ = dispatch((conn, src), &gate, &tx, &busy, |(c, _)| async move {
-        let _ = tokio::time::timeout(NEGOTIATION_TIMEOUT, reply_busy(c)).await;
+    let inbound = Inbound {
+        conn,
+        src,
+        remote_ep: ep,
+    };
+    let _ = dispatch(inbound, &gate, &tx, &busy, |i| async move {
+        let _ = tokio::time::timeout(NEGOTIATION_TIMEOUT, reply_busy(i.conn)).await;
     })
     .await;
 }
@@ -1440,16 +2022,32 @@ where
     }))
 }
 
-/// `fut` bounded by `limit`; on timeout returns a transport error and drops it.
-async fn accept_within<F, T>(limit: Duration, fut: F) -> Result<T>
+/// How a bounded pre-chat step ended without a result.
+#[derive(Debug)]
+enum StepError {
+    /// The time limit ran out.
+    Stalled(Duration),
+    /// The step itself failed.
+    Failed(Error),
+}
+
+impl std::fmt::Display for StepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StepError::Stalled(limit) => write!(f, "the step timed out after {limit:?}"),
+            StepError::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// `fut` bounded by `limit`; on timeout returns `Stalled` and drops it.
+async fn accept_within<F, T>(limit: Duration, fut: F) -> std::result::Result<T, StepError>
 where
-    F: std::future::Future<Output = Result<T>>,
+    F: Future<Output = Result<T>>,
 {
     match tokio::time::timeout(limit, fut).await {
-        Ok(r) => r,
-        Err(_) => Err(Error::Transport(format!(
-            "accept timed out after {limit:?}"
-        ))),
+        Ok(r) => r.map_err(StepError::Failed),
+        Err(_) => Err(StepError::Stalled(limit)),
     }
 }
 
@@ -1529,7 +2127,8 @@ async fn reply_busy<C: Connection>(mut conn: C) -> Result<()> {
 /// handshake and auth exchange all included). A timed-out future is dropped
 /// mid-await; `accept_or_resume` only mutates `sessions` after its last
 /// `.await`, so a timeout leaves the map unchanged (keep it that way). The
-/// revocation cache only ever gains verified, higher-seq lists.
+/// revocation cache only ever gains verified lists.
+#[allow(clippy::too_many_arguments)]
 async fn negotiate_accept<C: Connection>(
     conn: C,
     me: &DeviceCreds,
@@ -1538,18 +2137,13 @@ async fn negotiate_accept<C: Connection>(
     now: u64,
     cache: &mut RevocationCache,
     limit: Duration,
-) -> Result<(PeerAuth, ConnectedSession<C>)> {
-    match tokio::time::timeout(
+    rule: Admission,
+) -> std::result::Result<Option<(PeerAuth, ConnectedSession<C>)>, StepError> {
+    accept_within(
         limit,
-        accept_or_resume(conn, me, sessions, binding, now, cache),
+        accept_or_resume(conn, me, sessions, binding, now, cache, rule),
     )
     .await
-    {
-        Ok(r) => r,
-        Err(_) => Err(Error::Transport(format!(
-            "negotiation timed out after {limit:?}"
-        ))),
-    }
 }
 
 /// `negotiate_dial` bounded by `limit`.
@@ -1591,6 +2185,10 @@ async fn negotiate_dial_within<C: Connection>(
 /// if asked, available, unexpired and not revoked, otherwise run a fresh
 /// handshake plus the auth exchange. Returns the verified peer and the live
 /// session. `binding` is the channel binding of this connection.
+///
+/// Under [`Admission::VerifiedOnly`] a peer whose root is not trusted gets
+/// `Ok(None)`: a resume request is answered "busy" and the kept session stays;
+/// a fresh handshake is closed before our bundle is sent.
 async fn accept_or_resume<C: Connection>(
     mut conn: C,
     me: &DeviceCreds,
@@ -1598,7 +2196,8 @@ async fn accept_or_resume<C: Connection>(
     binding: &[u8],
     now: u64,
     cache: &mut RevocationCache,
-) -> Result<(PeerAuth, ConnectedSession<C>)> {
+    rule: Admission,
+) -> Result<Option<(PeerAuth, ConnectedSession<C>)>> {
     let preamble = conn.recv().await?;
     if preamble.len() > MAX_PREAMBLE_LEN {
         return Err(Error::Verify(format!(
@@ -1627,6 +2226,12 @@ async fn accept_or_resume<C: Connection>(
     if mode == MODE_RESUME {
         if let Some(kept) = sessions.get(&peer_id) {
             if resume_allowed(&kept.auth, now, cache) {
+                if rule == Admission::VerifiedOnly && !cache.trusts(&kept.auth.root.peer_id()) {
+                    conn.send(&[DECISION_BUSY]).await?;
+                    // Give the frame time to leave; ends early if the peer closes.
+                    let _ = tokio::time::timeout(BUSY_FLUSH, conn.recv()).await;
+                    return Ok(None);
+                }
                 // Prove we hold the session, then require the dialer's proof
                 // *before* the session is removed from the map or used.
                 let listener_nonce = resume_nonce()?;
@@ -1657,8 +2262,9 @@ async fn accept_or_resume<C: Connection>(
                 let kept = sessions
                     .remove(&peer_id)
                     .ok_or_else(|| Error::Verify("kept session vanished during resume".into()))?;
+                cache.touch(&auth.root.peer_id());
                 announce_peer(&auth, "peer resumed — no re-handshake");
-                return Ok((auth, ConnectedSession::resume(conn, kept.session)));
+                return Ok(Some((auth, ConnectedSession::resume(conn, kept.session))));
             }
             eprintln!(
                 "[lattice-net] kept session for this peer is expired or revoked — requiring a fresh handshake"
@@ -1671,21 +2277,24 @@ async fn accept_or_resume<C: Connection>(
     // Auth exchange, sealed by the new session: dialer's bundle first.
     let bundle = decode_auth_bundle(&cs.recv().await?)?;
     let auth = verify_peer_chain(&bundle, &peer, now, cache)?;
+    if rule == Admission::VerifiedOnly && !cache.trusts(&auth.root.peer_id()) {
+        return Ok(None);
+    }
     cs.send(&encode_auth_bundle(me)).await?;
     // Only a fully authenticated session replaces the stale one for this peer.
     sessions.remove(&peer_id);
     announce_peer(&auth, "peer connected (fresh session)");
-    Ok((auth, cs))
+    Ok(Some((auth, cs)))
 }
 
 /// Dialer loop: dial, negotiate resume-vs-fresh, chat; keep the `SecureSession`
 /// across drops so the next dial can resume.
 async fn connect(
-    me: DeviceCreds,
+    mut me: DeviceCreds,
     mut cache: RevocationCache,
     store: IdentityStore,
     ticket: String,
-    mut lines: StdinLines,
+    mut input: StdinInput,
 ) -> Result<()> {
     // Parse the ticket before binding or dialing; a bad ticket is fatal, not retried.
     let parsed = parse_ticket(&ticket)?;
@@ -1698,24 +2307,24 @@ async fn connect(
     let mut kept: Option<KeptPeer> = None;
     let mut backoff = 1u64;
     loop {
+        refresh_from_store(&store, &mut me, &mut cache);
         let r = dial_once(
-            &t, &ticket, &parsed, &me, &mut kept, &mut cache, &store, &mut lines,
+            &t, &ticket, &parsed, &me, &mut kept, &mut cache, &store, &mut input,
         )
         .await;
-        persist_cache(&store, &mut cache);
         match r {
             Ok(Outcome::LocalClosed) => {
                 eprintln!("[lattice-net] input closed — exiting");
                 break;
             }
-            Ok(Outcome::PeerDisconnected) => {
+            Ok(_) => {
                 backoff = 1;
                 eprintln!("[lattice-net] peer disconnected — reconnecting...");
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             Err(e) if e.to_string().contains(VERSION_ERR_MARK) => return Err(e),
             Err(e) => {
-                eprintln!("[lattice-net] connect/session failed: {e} — retrying in {backoff}s");
+                note(&format!("connect/session failed: {e} — retrying in {backoff}s"));
                 tokio::time::sleep(Duration::from_secs(backoff)).await;
                 backoff = (backoff * 2).min(30);
             }
@@ -1854,6 +2463,7 @@ async fn negotiate_dial<C: Connection>(
             let k = kept
                 .take()
                 .ok_or_else(|| Error::Verify("kept session vanished during resume".into()))?;
+            cache.touch(&k.auth.root.peer_id());
             announce_peer(&k.auth, "resumed — no re-handshake");
             Ok((k.auth, ConnectedSession::resume(conn, k.session)))
         }
@@ -1874,8 +2484,8 @@ async fn dial_once(
     kept: &mut Option<KeptPeer>,
     cache: &mut RevocationCache,
     store: &IdentityStore,
-    lines: &mut StdinLines,
-) -> Result<Outcome> {
+    input: &mut StdinInput,
+) -> Result<Outcome<()>> {
     eprintln!("[lattice-net] dialing peer...");
     let (dialed, conn) = t.connect_ticket(ticket).await?;
     // The ticket we dialed must be the one we parsed, and we must have
@@ -1887,7 +2497,7 @@ async fn dial_once(
     let binding = channel_binding(&t.endpoint_id_bytes(), &conn.remote_endpoint_id());
 
     let limit = NEGOTIATION_TIMEOUT;
-    let (auth, cs) = negotiate_dial_within(
+    let negotiated = negotiate_dial_within(
         conn,
         me,
         &parsed.root_id,
@@ -1898,16 +2508,24 @@ async fn dial_once(
         cache,
         limit,
     )
-    .await?;
+    .await;
+    let unstored = persist_cache(store, cache);
+    let (auth, cs) = negotiated?;
+    if unstored.contains(&auth.root.peer_id()) {
+        *kept = None;
+        return Err(Error::Other(
+            "refusing this peer: its revocation list could not be stored".into(),
+        ));
+    }
     report_peer_trust(store, &me.root, &auth.root);
 
-    match chat(cs, lines).await {
-        Ok((Outcome::PeerDisconnected, recovered)) => {
+    match chat(cs, input, None, std::future::pending::<()>()).await {
+        Ok((Outcome::LocalClosed, _)) => Ok(Outcome::LocalClosed),
+        Ok((_, recovered)) => {
             // keep for resume (None if unrecoverable)
             *kept = recovered.map(|session| KeptPeer { session, auth });
             Ok(Outcome::PeerDisconnected)
         }
-        Ok((Outcome::LocalClosed, _)) => Ok(Outcome::LocalClosed),
         Err(e) => {
             *kept = None;
             Err(e)
@@ -1915,28 +2533,89 @@ async fn dial_once(
     }
 }
 
-/// Full-duplex chat over one session: a reader task decrypts incoming frames
-/// while this task encrypts stdin lines. The ratchet is shared behind a mutex
-/// (brief locks, no I/O held); the QUIC halves run concurrently. On a drop it
-/// returns the recovered `SecureSession` so the caller can resume it.
-async fn chat(
+/// The sending half of a chat connection.
+trait FrameSend {
+    fn send_frame(&mut self, frame: &[u8]) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// The receiving half of a chat connection.
+trait FrameRecv {
+    fn recv_frame(&mut self) -> impl Future<Output = Result<Vec<u8>>> + Send;
+}
+
+impl FrameSend for SendStream {
+    async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
+        write_frame(self, frame).await
+    }
+}
+
+impl FrameRecv for RecvStream {
+    async fn recv_frame(&mut self) -> Result<Vec<u8>> {
+        read_frame(self).await
+    }
+}
+
+/// [`chat_over`] on the two halves of an iroh connection.
+async fn chat<R, F, T>(
     sess: ConnectedSession<IrohConn>,
-    lines: &mut StdinLines,
-) -> Result<(Outcome, Option<SecureSession>)> {
+    input: &mut Input<R>,
+    idle: Option<Duration>,
+    interrupt: F,
+) -> Result<(Outcome<T>, Option<SecureSession>)>
+where
+    R: AsyncBufRead + Unpin,
+    F: Future<Output = T>,
+{
     let (conn, secure) = sess.into_parts();
-    let (mut send, mut recv) = conn.into_split();
+    let (send, recv) = conn.into_split();
+    chat_over(secure, send, recv, input, idle, interrupt).await
+}
+
+/// Full-duplex chat over one session: a reader task decrypts incoming frames
+/// while this task encrypts input lines. The ratchet is shared behind a mutex
+/// (brief locks, no I/O held); the two halves run concurrently. When the chat
+/// ends the reader is stopped and the `SecureSession` is returned so the caller
+/// can resume it.
+///
+/// `idle`: `None` = no idle limit; with a limit, one frame write is also
+/// bounded by `NEGOTIATION_TIMEOUT`. `interrupt` ends the chat when it
+/// resolves.
+async fn chat_over<S, V, R, F, T>(
+    secure: SecureSession,
+    mut send: S,
+    mut recv: V,
+    input: &mut Input<R>,
+    idle: Option<Duration>,
+    interrupt: F,
+) -> Result<(Outcome<T>, Option<SecureSession>)>
+where
+    S: FrameSend,
+    V: FrameRecv + Send + 'static,
+    R: AsyncBufRead + Unpin,
+    F: Future<Output = T>,
+{
     let secure = Arc::new(Mutex::new(secure));
+    // When we last heard from the peer or sent it a line.
+    let active = Arc::new(std::sync::Mutex::new(Instant::now()));
 
     // Reader task: decrypt + print; signal `lost` when the peer drops.
     let lost = Arc::new(Notify::new());
     let secure_r = secure.clone();
     let lost_r = lost.clone();
+    let active_r = active.clone();
     let reader = tokio::spawn(async move {
-        while let Ok(frame) = read_frame(&mut recv).await {
+        while let Ok(frame) = recv.recv_frame().await {
             match secure_r.lock().await.open(&frame) {
-                Ok(pt) => println!("peer> {}", String::from_utf8_lossy(&pt)),
+                Ok(pt) => {
+                    *lock_guard(&active_r) = Instant::now();
+                    // One call, so that the lines of a message stay together.
+                    println!(
+                        "{}",
+                        terminal_lines(PEER_PREFIX, &String::from_utf8_lossy(&pt))
+                    );
+                }
                 Err(e) => {
-                    eprintln!("[lattice-net] decrypt error: {e}");
+                    note(&format!("decrypt error: {e}"));
                     break;
                 }
             }
@@ -1944,21 +2623,56 @@ async fn chat(
         lost_r.notify_one();
     });
 
-    // Writer: stdin lines -> encrypt -> send, cancelled promptly if the peer drops.
-    let outcome = loop {
+    // Writer: input lines -> encrypt -> send, cancelled promptly if the peer drops.
+    tokio::pin!(interrupt);
+    let mut wake = Instant::now() + idle.unwrap_or_default();
+    let outcome: Result<Outcome<T>> = loop {
         tokio::select! {
-            maybe = lines.next_line() => {
-                match maybe.map_err(|e| Error::Other(format!("stdin: {e}")))? {
-                    Some(line) => {
-                        let frame = { secure.lock().await.seal(line.as_bytes())? };
-                        if write_frame(&mut send, &frame).await.is_err() {
-                            break Outcome::PeerDisconnected;
+            biased;
+            t = &mut interrupt => break Ok(Outcome::Interrupted(t)),
+            _ = lost.notified() => break Ok(Outcome::PeerDisconnected),
+            _ = tokio::time::sleep_until(wake), if idle.is_some() => {
+                let deadline = *lock_guard(&active) + idle.unwrap_or_default();
+                if Instant::now() >= deadline {
+                    break Ok(Outcome::Idle);
+                }
+                wake = deadline;
+            }
+            maybe = input.next() => {
+                let line = match maybe {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break Ok(Outcome::LocalClosed),
+                    Err(e) => {
+                        note(&format!("stdin: {e}"));
+                        break Ok(Outcome::LocalClosed);
+                    }
+                };
+                let frame = match secure.lock().await.seal(line.as_bytes()) {
+                    Ok(f) => f,
+                    Err(e) => break Err(e),
+                };
+                let write = async {
+                    let write = send.send_frame(&frame);
+                    match idle {
+                        Some(_) => matches!(
+                            tokio::time::timeout(NEGOTIATION_TIMEOUT, write).await,
+                            Ok(Ok(()))
+                        ),
+                        None => write.await.is_ok(),
+                    }
+                };
+                // A peer that is slow to read must not delay the interrupt.
+                tokio::select! {
+                    biased;
+                    t = &mut interrupt => break Ok(Outcome::Interrupted(t)),
+                    sent = write => {
+                        if !sent {
+                            break Ok(Outcome::PeerDisconnected);
                         }
                     }
-                    None => break Outcome::LocalClosed,
                 }
+                *lock_guard(&active) = Instant::now();
             }
-            _ = lost.notified() => break Outcome::PeerDisconnected,
         }
     };
 
@@ -1967,7 +2681,7 @@ async fn chat(
     reader.abort();
     let _ = reader.await;
     let recovered = Arc::try_unwrap(secure).ok().map(|m| m.into_inner());
-    Ok((outcome, recovered))
+    Ok((outcome?, recovered))
 }
 
 #[cfg(test)]
@@ -2004,6 +2718,38 @@ mod tests {
 
     fn cache() -> RevocationCache {
         RevocationCache::new()
+    }
+
+    /// `accept_or_resume` for any peer.
+    async fn accept_or_resume<C: Connection>(
+        conn: C,
+        me: &DeviceCreds,
+        sessions: &mut KeptSessions,
+        binding: &[u8],
+        now: u64,
+        cache: &mut RevocationCache,
+    ) -> Result<(PeerAuth, ConnectedSession<C>)> {
+        super::accept_or_resume(conn, me, sessions, binding, now, cache, Admission::AnyPeer)
+            .await?
+            .ok_or_else(|| Error::Other("not admitted".into()))
+    }
+
+    /// `negotiate_accept` for any peer, with plain errors.
+    async fn negotiate_accept<C: Connection>(
+        conn: C,
+        me: &DeviceCreds,
+        sessions: &mut KeptSessions,
+        binding: &[u8],
+        now: u64,
+        cache: &mut RevocationCache,
+        limit: Duration,
+    ) -> Result<(PeerAuth, ConnectedSession<C>)> {
+        let rule = Admission::AnyPeer;
+        match super::negotiate_accept(conn, me, sessions, binding, now, cache, limit, rule).await {
+            Ok(x) => x.ok_or_else(|| Error::Other("not admitted".into())),
+            Err(StepError::Failed(e)) => Err(e),
+            Err(e) => Err(Error::Transport(e.to_string())),
+        }
     }
 
     fn ids(c: &DeviceCreds) -> ([u8; 32], [u8; 32]) {
@@ -3137,14 +3883,14 @@ mod tests {
         )
         .await
         .expect("accept_within must not hang");
-        assert!(matches!(r, Err(Error::Transport(_))));
+        assert!(matches!(r, Err(StepError::Stalled(SHORT))));
     }
 
     #[tokio::test]
     async fn accept_within_passes_results_through() {
         assert_eq!(accept_within(SHORT, async { Ok(5) }).await.unwrap(), 5);
         let r = accept_within(SHORT, async { Err::<(), _>(Error::Verify("x".into())) }).await;
-        assert!(matches!(r, Err(Error::Verify(_))));
+        assert!(matches!(r, Err(StepError::Failed(Error::Verify(_)))));
     }
 
     #[tokio::test]
@@ -3159,7 +3905,7 @@ mod tests {
         // B finishes while A is still waiting for its timeout.
         assert!(b.await.unwrap().is_ok());
         assert!(!a.is_finished());
-        assert!(matches!(a.await.unwrap(), Err(Error::Transport(_))));
+        assert!(matches!(a.await.unwrap(), Err(StepError::Stalled(_))));
         assert_eq!(s.available_permits(), 2);
     }
 
@@ -3304,10 +4050,12 @@ mod tests {
             let k = Keypair::generate(CryptoSuite::Classical).unwrap();
             assert!(cc.observe(k.revoke_devices(1, 0, &[]).unwrap()));
         }
+        // A new root takes the place of the least recently used one.
         let extra = Keypair::generate(CryptoSuite::Classical).unwrap();
-        assert!(!cc.observe(extra.revoke_devices(1, 0, &[]).unwrap()));
-        assert!(cc.get(&extra.peer_id()).is_none());
-        assert!(cc.observe(first.revoke_devices(2, 0, &[]).unwrap()));
+        assert!(cc.observe(extra.revoke_devices(1, 0, &[]).unwrap()));
+        assert!(cc.get(&extra.peer_id()).is_some());
+        assert!(cc.get(&first.peer_id()).is_none());
+        assert!(cc.observe(extra.revoke_devices(2, 0, &[]).unwrap()));
         assert_eq!(cc.lists.len(), MAX_CACHED_ROOTS);
     }
 
@@ -3566,6 +4314,761 @@ mod tests {
         match cmd(&["import-root", "abandon", "abandon"]) {
             Err(Error::Other(m)) => assert!(m.contains("stdin")),
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// Output, cache, input, reload, slot and `import-root` rules.
+    mod behaviour {
+        use super::*;
+        use std::path::PathBuf;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncWriteExt, DuplexStream};
+        use tokio::sync::mpsc;
+
+        /// Far enough ahead for the real clock that `Listener` uses.
+        const LONG: u64 = 4_000_000_000;
+        const DIALER_EP: [u8; 32] = [0xd1; 32];
+        const OWN_EP: [u8; 32] = [0x11; 32];
+
+        // ---- terminal output ----
+
+        #[test]
+        fn terminal_lines_escapes_control_and_bidi_characters() {
+            let listed = [
+                '\x00', '\x07', '\x08', '\t', '\r', '\x1b', '\x1f', '\x7f', '\u{80}', '\u{85}',
+                '\u{9b}', '\u{9f}', '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}',
+                '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}',
+                '\u{2069}', '\u{2028}', '\u{2029}',
+            ];
+            for c in listed {
+                let out = terminal_lines(PEER_PREFIX, &format!("a{c}b"));
+                let want = format!("peer> a{}b", c.escape_default());
+                assert_eq!(out, want, "{:?}", c);
+                assert!(!out.contains(c));
+                assert_eq!(terminal_lines("", &out), out, "idempotent");
+            }
+            assert_eq!(terminal_lines("", "\x1b[2J\r\t"), "\\u{1b}[2J\\r\\t");
+        }
+
+        #[test]
+        fn terminal_lines_keeps_other_text_and_prefixes_every_line() {
+            let text = "héllo 日本 שלום مرحبا 👩‍👩‍👧 \\n";
+            assert_eq!(terminal_lines(PEER_PREFIX, text), format!("peer> {text}"));
+            assert_eq!(
+                terminal_lines(PEER_PREFIX, "x\n[lattice-net] y\n"),
+                "peer> x\npeer> [lattice-net] y\npeer> "
+            );
+            assert_eq!(terminal_lines(PEER_PREFIX, ""), "peer> ");
+        }
+
+        #[test]
+        fn terminal_lines_covers_error_text() {
+            let e = Error::Transport("closed: \x1b]0;t\x07\nz".into());
+            let out = terminal_lines(LOG_PREFIX, &e.to_string());
+            let lines: Vec<&str> = out.split('\n').collect();
+            assert_eq!(lines.len(), 2);
+            for line in lines {
+                assert!(line.starts_with(LOG_PREFIX), "{line}");
+                assert!(!line.chars().any(char::is_control), "{line}");
+            }
+        }
+
+        /// The text of a macro call after its `(`, up to the matching `)`.
+        fn call_body(rest: &str) -> &str {
+            let (mut depth, mut quoted, mut escaped) = (1u32, false, false);
+            for (i, c) in rest.char_indices() {
+                if quoted {
+                    match c {
+                        _ if escaped => escaped = false,
+                        '\\' => escaped = true,
+                        '"' => quoted = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                match c {
+                    '"' => quoted = true,
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    return &rest[..i];
+                }
+            }
+            panic!("unterminated macro call");
+        }
+
+        #[test]
+        fn no_print_macro_interpolates_an_error() {
+            let source = include_str!("lattice-net.rs");
+            let code = source.split("\nmod tests {").next().unwrap();
+            assert!(code.len() < source.len());
+            // Also matches `eprintln!(`.
+            let calls: Vec<&str> = code
+                .match_indices("println!(")
+                .map(|(i, m)| call_body(&code[i + m.len()..]))
+                .collect();
+            assert!(calls.len() > 10);
+            for call in calls {
+                assert!(!call.contains("{e}") && !call.contains("{e:"), "{call}");
+            }
+        }
+
+        // ---- revocation cache ----
+
+        fn classical() -> Keypair {
+            Keypair::generate(CryptoSuite::Classical).unwrap()
+        }
+
+        fn list_of(root: &Keypair, seq: u64) -> RevocationList {
+            root.revoke_devices(seq, 0, &[]).unwrap()
+        }
+
+        /// A cache holding `MAX_CACHED_ROOTS` roots, the first observed first.
+        fn filled() -> (RevocationCache, Vec<Keypair>) {
+            let mut c = cache();
+            let roots: Vec<Keypair> = (0..MAX_CACHED_ROOTS).map(|_| classical()).collect();
+            for r in &roots {
+                assert!(c.observe(list_of(r, 1)));
+            }
+            (c, roots)
+        }
+
+        #[test]
+        fn a_new_root_evicts_the_least_recently_used_stranger() {
+            let (mut c, roots) = filled();
+            let friend = classical();
+            c.set_known(Some(vec![friend.peer_id()]));
+            assert!(c.observe(list_of(&friend, 1)));
+            assert_eq!(c.lists.len(), MAX_CACHED_ROOTS);
+            assert!(c.get(&roots[0].peer_id()).is_none());
+            assert_eq!(c.take_evicted(), vec![roots[0].peer_id()]);
+
+            // A touched root, or one seen again with the same list, is kept.
+            c.touch(&roots[1].peer_id());
+            assert!(!c.observe(list_of(&roots[2], 1)));
+            assert!(c.observe(list_of(&classical(), 1)));
+            assert_eq!(c.take_evicted(), vec![roots[3].peer_id()]);
+        }
+
+        #[test]
+        fn eviction_skips_own_and_known_roots() {
+            let mut c = cache();
+            let own = classical();
+            c.set_own(own.peer_id());
+            assert!(c.observe(list_of(&own, 1)));
+            let (known, stranger) = (classical(), classical());
+            c.set_known(Some(vec![known.peer_id()]));
+            assert!(c.observe(list_of(&known, 1)));
+            assert!(c.observe(list_of(&stranger, 1)));
+            for _ in 2..MAX_CACHED_ROOTS {
+                assert!(c.observe(list_of(&classical(), 1)));
+            }
+            assert!(c.take_evicted().is_empty());
+            assert!(c.observe(list_of(&classical(), 1)));
+            assert_eq!(c.take_evicted(), vec![stranger.peer_id()]);
+            assert!(c.get(&own.peer_id()).is_some());
+            assert!(c.get(&known.peer_id()).is_some());
+        }
+
+        #[test]
+        fn own_list_fits_beside_a_full_cache() {
+            let (mut c, _roots) = filled();
+            let own = classical();
+            c.set_own(own.peer_id());
+            assert!(c.observe(list_of(&own, 1)));
+            assert_eq!(c.lists.len(), MAX_CACHED_ROOTS + 1);
+            assert!(c.take_evicted().is_empty());
+        }
+
+        #[test]
+        fn nothing_is_evicted_when_all_are_known_or_known_is_unreadable() {
+            let (mut c, roots) = filled();
+            let all: Vec<PeerId> = roots.iter().map(|r| r.peer_id()).collect();
+            for (seq, known) in [(2, Some(all)), (3, None)] {
+                c.set_known(known);
+                let new = classical();
+                assert!(!c.observe(list_of(&new, 1)));
+                assert!(c.get(&new.peer_id()).is_none());
+                assert!(c.take_evicted().is_empty());
+                assert!(c.observe(list_of(&roots[0], seq)));
+                assert_eq!(c.lists.len(), MAX_CACHED_ROOTS);
+            }
+        }
+
+        #[test]
+        fn chain_refuses_a_list_that_cannot_be_stored() {
+            let (mut c, _roots) = filled();
+            c.set_known(None);
+            let root = id();
+            let mut peer = creds_with(&root, FAR);
+            peer.revocation = Some(list_of(&root, 2));
+            let check = |c: &mut RevocationCache, p: &DeviceCreds| {
+                verify_peer_chain(&bundle_of(p), p.device.public(), NOW, c)
+            };
+            assert!(matches!(
+                check(&mut c, &peer),
+                Err(Error::Verify(m)) if m == UNSTORED_LIST
+            ));
+            // With room, an equal and then a higher cached list are fine.
+            let mut c = cache();
+            assert!(c.observe(list_of(&root, 2)));
+            assert!(check(&mut c, &peer).is_ok());
+            assert!(c.observe(list_of(&root, 3)));
+            assert!(check(&mut c, &peer).is_ok());
+        }
+
+        // ---- stores and listeners ----
+
+        /// A temp directory removed on drop.
+        struct Tmp(PathBuf);
+
+        impl Drop for Tmp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn temp_store() -> (IdentityStore, Tmp) {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "lattice-net-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            (IdentityStore::with_dir(dir.clone()), Tmp(dir))
+        }
+
+        #[test]
+        fn persisted_files_follow_the_cache() {
+            let (store, _tmp) = temp_store();
+            let (mut c, roots) = filled();
+            assert!(persist_cache(&store, &mut c).is_empty());
+            let new = classical();
+            assert!(c.observe(list_of(&new, 1)));
+            assert!(persist_cache(&store, &mut c).is_empty());
+            let file = |k: &Keypair| _tmp.0.join("peers").join(format!("{}.rev", k.peer_id()));
+            assert!(!file(&roots[0]).exists());
+            assert!(file(&new).exists());
+            let on_disk: HashSet<PeerId> = store
+                .load_peer_revocations()
+                .unwrap()
+                .iter()
+                .map(|l| l.root().clone())
+                .collect();
+            let cached: HashSet<PeerId> = c.lists.keys().cloned().collect();
+            assert_eq!(on_disk, cached);
+        }
+
+        fn listener(me: DeviceCreds, limit: Duration) -> (Listener, Tmp) {
+            let (store, tmp) = temp_store();
+            let guard = flood::FloodGuard::new(flood::MonotonicClock::new(), listener_limits());
+            let mut c = cache();
+            c.set_own(me.root.peer_id());
+            let listener = Listener {
+                me,
+                cache: c,
+                store,
+                sessions: KeptSessions::new(),
+                guard: Arc::new(std::sync::Mutex::new(guard)),
+                own_ep: OWN_EP,
+                limit,
+            };
+            (listener, tmp)
+        }
+
+        fn inbound(conn: MemoryConn) -> Inbound<MemoryConn> {
+            Inbound {
+                conn,
+                src: src1(),
+                remote_ep: DIALER_EP,
+            }
+        }
+
+        fn long_creds() -> DeviceCreds {
+            creds_with(&id(), LONG)
+        }
+
+        type Dialed = Result<(PeerAuth, ConnectedSession<MemoryConn>)>;
+
+        /// One connection from `dialer` to `l`.
+        async fn visit(
+            l: &mut Listener,
+            dialer: &DeviceCreds,
+            kept: &mut Option<KeptPeer>,
+            cache: &mut RevocationCache,
+            rule: Admission,
+        ) -> (Option<Admitted<MemoryConn>>, Dialed) {
+            let (dial, listen) = pair().await;
+            let (root, device) = ids(&l.me);
+            let binding = bnd();
+            tokio::join!(
+                l.negotiate(inbound(listen), rule),
+                negotiate_dial(dial, dialer, &root, &device, kept, &binding, NOW, cache)
+            )
+        }
+
+        fn source_banned(l: &Listener) -> bool {
+            lock_guard(&l.guard).admit_source(&src1()) == Err(flood::DropReason::SourceBanned)
+        }
+
+        #[tokio::test]
+        async fn an_unwritable_peer_cache_refuses_the_peer() {
+            let alice_root = id();
+            let mut alice = creds_with(&alice_root, LONG);
+            alice.revocation = Some(list_of(&alice_root, 1));
+            let (mut l, tmp) = listener(long_creds(), MEDIUM);
+            std::fs::write(tmp.0.join("peers"), b"not a directory").unwrap();
+
+            let mut c = cache();
+            assert!(c.observe(list_of(&alice_root, 1)));
+            let root = alice_root.peer_id();
+            assert_eq!(persist_cache(&l.store, &mut c), vec![root.clone()]);
+            assert_eq!(persist_cache(&l.store, &mut c), vec![root]);
+
+            let (mut k, mut ca) = (None, cache());
+            let (got, _) = visit(&mut l, &alice, &mut k, &mut ca, Admission::AnyPeer).await;
+            assert!(got.is_none());
+            assert!(l.sessions.is_empty());
+        }
+
+        #[tokio::test]
+        async fn own_list_is_reloaded_before_each_negotiation() {
+            let root = id();
+            let alice = long_creds();
+            let (mut l, _tmp) = listener(creds_with(&root, LONG), MEDIUM);
+            let mut first = cache();
+            let (got, dialed) =
+                visit(&mut l, &alice, &mut None, &mut first, Admission::AnyPeer).await;
+            assert!(got.is_some() && dialed.is_ok());
+            assert!(first.get(&root.peer_id()).is_none());
+
+            l.store.store_revocation(&list_of(&root, 1)).unwrap();
+            let mut second = cache();
+            let (got, dialed) =
+                visit(&mut l, &alice, &mut None, &mut second, Admission::AnyPeer).await;
+            assert!(got.is_some() && dialed.is_ok());
+            assert_eq!(second.get(&root.peer_id()).unwrap().seq(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_bad_own_list_keeps_the_current_one() {
+            let root = id();
+            let alice = long_creds();
+            let (mut l, tmp) = listener(creds_with(&root, LONG), MEDIUM);
+            l.store.store_revocation(&list_of(&root, 2)).unwrap();
+            refresh_from_store(&l.store, &mut l.me, &mut l.cache);
+            assert_eq!(l.me.revocation.as_ref().unwrap().seq(), 2);
+
+            let mut forged = list_of(&root, 9).to_bytes();
+            *forged.last_mut().unwrap() ^= 1;
+            let bad = [
+                list_of(&root, 1).to_bytes(),
+                list_of(&id(), 9).to_bytes(),
+                forged,
+                b"junk".to_vec(),
+            ];
+            for bytes in bad {
+                std::fs::write(tmp.0.join("revocation.bin"), bytes).unwrap();
+                let (got, dialed) =
+                    visit(&mut l, &alice, &mut None, &mut cache(), Admission::AnyPeer).await;
+                assert!(got.is_some() && dialed.is_ok());
+                assert_eq!(l.me.revocation.as_ref().unwrap().seq(), 2);
+            }
+        }
+
+        #[tokio::test]
+        async fn verified_only_admits_a_known_root_and_turns_away_a_stranger() {
+            let (friend, stranger) = (long_creds(), long_creds());
+            let (mut l, _tmp) = listener(long_creds(), MEDIUM);
+            l.store.add_known_peer(&friend.root.peer_id()).unwrap();
+            let rule = Admission::VerifiedOnly;
+            let (got, dialed) = visit(&mut l, &friend, &mut None, &mut cache(), rule).await;
+            assert!(got.expect("admitted").verified);
+            assert!(dialed.is_ok());
+
+            for _ in 0..MAX_FAILURES_BEFORE_BAN {
+                let (got, dialed) = visit(&mut l, &stranger, &mut None, &mut cache(), rule).await;
+                assert!(got.is_none());
+                assert!(dialed.is_err());
+            }
+            assert!(!source_banned(&l), "nothing is counted");
+        }
+
+        /// `(dialer, listener, dialer's kept session, listener's kept session)`.
+        fn long_pair() -> (DeviceCreds, DeviceCreds, KeptPeer, KeptPeer) {
+            let (alice, bob) = (long_creds(), long_creds());
+            let (m1, pending) =
+                SecureSession::initiate(&alice.device, bob.device.public(), b"").unwrap();
+            let (m2, b) =
+                SecureSession::respond(&bob.device, alice.device.public(), b"", &m1).unwrap();
+            let a = pending.finish(&m2).unwrap();
+            let (ka, kb) = (kept(a, &bob), kept(b, &alice));
+            (alice, bob, ka, kb)
+        }
+
+        #[tokio::test]
+        async fn a_strangers_resume_under_verified_only_is_busy() {
+            let (alice, bob, a, b) = long_pair();
+            let (mut l, _tmp) = listener(bob, MEDIUM);
+            l.sessions.insert(alice.device.peer_id(), b);
+            let mut k = Some(a);
+            let rule = Admission::VerifiedOnly;
+            let (got, dialed) = visit(&mut l, &alice, &mut k, &mut cache(), rule).await;
+            assert!(got.is_none());
+            assert!(matches!(
+                dialed,
+                Err(Error::Transport(m)) if m == "listener is busy"
+            ));
+            assert!(k.is_some());
+            assert!(l.sessions.contains_key(&alice.device.peer_id()));
+        }
+
+        #[tokio::test]
+        async fn next_challenger_skips_strangers_and_holds_the_claim() {
+            let (friend, stranger) = (long_creds(), long_creds());
+            let (mut l, _tmp) = listener(long_creds(), MEDIUM);
+            l.store.add_known_peer(&friend.root.peer_id()).unwrap();
+            let (root, device) = ids(&l.me);
+            let gate = Arc::new(ChatGate::new());
+            let (tx, mut rx) = mpsc::channel(1);
+            let script = async {
+                let binding = bnd();
+                let mut sessions = Vec::new();
+                for dialer in [&stranger, &friend] {
+                    // The acceptor claims the gate before it forwards.
+                    tokio::time::timeout(MEDIUM, async {
+                        while !gate.try_claim() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("gate freed");
+                    let (dial, listen) = pair().await;
+                    assert!(tx.send(inbound(listen)).await.is_ok());
+                    let (mut k, mut c) = (None, cache());
+                    sessions.push(
+                        negotiate_dial(
+                            dial,
+                            dialer,
+                            &root,
+                            &device,
+                            &mut k,
+                            &binding,
+                            NOW,
+                            &mut c,
+                        )
+                        .await,
+                    );
+                }
+                sessions
+            };
+            let ((admitted, claim), dialed) = tokio::join!(l.next_challenger(&mut rx, &gate), script);
+            assert!(dialed[0].is_err() && dialed[1].is_ok());
+            assert_eq!(admitted.auth.root.peer_id(), friend.root.peer_id());
+            assert!(!gate.try_claim(), "claim held");
+            drop(claim);
+            assert!(gate.try_claim());
+        }
+
+        #[tokio::test]
+        async fn dropping_next_challenger_frees_the_gate() {
+            let (mut l, _tmp) = listener(long_creds(), MEDIUM);
+            let gate = Arc::new(ChatGate::new());
+            let (tx, mut rx) = mpsc::channel(1);
+            let (_dial, listen) = pair().await;
+            assert!(gate.try_claim());
+            assert!(tx.send(inbound(listen)).await.is_ok());
+            let waited = tokio::time::timeout(SHORT, l.next_challenger(&mut rx, &gate)).await;
+            assert!(waited.is_err());
+            assert!(gate.try_claim());
+            assert!(!source_banned(&l));
+        }
+
+        #[tokio::test]
+        async fn a_silent_peer_is_a_stall() {
+            let (mut l, _tmp) = listener(long_creds(), SHORT);
+            for _ in 0..MAX_STALLS_BEFORE_BAN {
+                assert!(!source_banned(&l));
+                let (_dial, listen) = pair().await;
+                let got = l.negotiate(inbound(listen), Admission::AnyPeer).await;
+                assert!(got.is_none());
+            }
+            assert!(source_banned(&l));
+        }
+
+        #[tokio::test]
+        async fn a_malformed_preamble_is_only_a_failure() {
+            let (mut l, _tmp) = listener(long_creds(), MEDIUM);
+            for n in 1..=MAX_FAILURES_BEFORE_BAN {
+                let (mut dial, listen) = pair().await;
+                dial.send(&[WIRE_VERSION]).await.unwrap();
+                let got = l.negotiate(inbound(listen), Admission::AnyPeer).await;
+                assert!(got.is_none());
+                if n == MAX_STALLS_BEFORE_BAN {
+                    assert!(!source_banned(&l));
+                }
+            }
+            assert!(source_banned(&l));
+        }
+
+        #[test]
+        fn slot_and_stall_constants() {
+            assert_eq!(UNVERIFIED_IDLE_TIMEOUT, Duration::from_secs(300));
+            assert_eq!(MAX_STALLS_BEFORE_BAN, 4);
+            assert_eq!(STALL_WINDOW, Duration::from_secs(600));
+            let stall = listener_limits().stall;
+            assert_eq!(stall.max_failures, MAX_STALLS_BEFORE_BAN);
+            assert_eq!(stall.window, STALL_WINDOW);
+            assert_eq!(stall.ban_for, BAN_DURATION);
+        }
+
+        // ---- input between chats ----
+
+        type Piped = Input<BufReader<DuplexStream>>;
+
+        fn piped() -> (DuplexStream, Piped) {
+            let (writer, reader) = tokio::io::duplex(64 * 1024);
+            (writer, Input::new(BufReader::new(reader)))
+        }
+
+        async fn next_line(input: &mut Input<impl AsyncBufRead + Unpin>) -> Option<String> {
+            tokio::time::timeout(MEDIUM, input.next())
+                .await
+                .expect("a line or end of input")
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn held_lines_go_to_the_same_or_first_peer() {
+            let (a, b) = (pidn(1), pidn(2));
+            for last in [Some(&a), None] {
+                let next = if last.is_some() { &a } else { &b };
+                let mut input = Input::new(&b"one\ntwo\n"[..]);
+                input.hold_while(tokio::time::sleep(SHORT)).await;
+                assert_eq!(input.settle(last, next).await, 0);
+                assert_eq!(next_line(&mut input).await.as_deref(), Some("one"));
+                assert_eq!(next_line(&mut input).await.as_deref(), Some("two"));
+                assert_eq!(next_line(&mut input).await, None);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_different_peer_gets_only_later_input() {
+            let (mut writer, mut input) = piped();
+            let old = "old\n".repeat(500);
+            writer.write_all(old.as_bytes()).await.unwrap();
+            assert_eq!(input.settle(Some(&pidn(1)), &pidn(2)).await, 500);
+            writer.write_all(b"later\n").await.unwrap();
+            assert_eq!(next_line(&mut input).await.as_deref(), Some("later"));
+        }
+
+        #[tokio::test]
+        async fn end_of_input_does_not_end_the_wait() {
+            let mut input = Input::new(&b"hi\n"[..]);
+            let start = Instant::now();
+            let out = input
+                .hold_while(async {
+                    tokio::time::sleep(SHORT).await;
+                    7
+                })
+                .await;
+            assert_eq!(out, 7);
+            assert!(start.elapsed() >= SHORT);
+            assert_eq!(next_line(&mut input).await.as_deref(), Some("hi"));
+            assert_eq!(next_line(&mut input).await, None);
+        }
+
+        #[tokio::test]
+        async fn held_input_is_bounded() {
+            let text = format!("{}\n", "x".repeat(1023)).repeat(1100);
+            let mut input = Input::new(text.as_bytes());
+            input.hold_while(tokio::time::sleep(MEDIUM / 5)).await;
+            assert!(input.eof && input.overflow);
+            assert!(input.held_bytes <= MAX_HELD_INPUT_BYTES);
+            assert_eq!(input.held.len(), MAX_HELD_INPUT_BYTES / 1024);
+            while next_line(&mut input).await.is_some() {}
+            assert!(!input.overflow);
+        }
+
+        // ---- chat core ----
+
+        struct Tx(mpsc::UnboundedSender<Vec<u8>>);
+        struct Rx(mpsc::UnboundedReceiver<Vec<u8>>);
+
+        impl FrameSend for Tx {
+            async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
+                self.0
+                    .send(frame.to_vec())
+                    .map_err(|_| Error::Transport("closed".into()))
+            }
+        }
+
+        impl FrameRecv for Rx {
+            async fn recv_frame(&mut self) -> Result<Vec<u8>> {
+                self.0
+                    .recv()
+                    .await
+                    .ok_or_else(|| Error::Transport("closed".into()))
+            }
+        }
+
+        /// Our end of a chat and the peer's session and channel ends.
+        struct Chat {
+            ours: SecureSession,
+            send: Tx,
+            recv: Rx,
+            theirs: SecureSession,
+            to_us: mpsc::UnboundedSender<Vec<u8>>,
+            from_us: mpsc::UnboundedReceiver<Vec<u8>>,
+        }
+
+        fn chat_ends() -> Chat {
+            let (_, _, a, b) = genuine();
+            let (send, from_us) = mpsc::unbounded_channel();
+            let (to_us, recv) = mpsc::unbounded_channel();
+            Chat {
+                ours: a.session,
+                send: Tx(send),
+                recv: Rx(recv),
+                theirs: b.session,
+                to_us,
+                from_us,
+            }
+        }
+
+        const IDLE: Duration = Duration::from_millis(500);
+        const STEP: Duration = Duration::from_millis(100);
+        const STEPS: u32 = 8;
+
+        #[tokio::test]
+        async fn a_silent_chat_goes_idle_only_with_a_limit() {
+            let c = chat_ends();
+            let (_writer, mut input) = piped();
+            let never = std::future::pending::<()>();
+            let chat = chat_over(c.ours, c.send, c.recv, &mut input, Some(SHORT), never);
+            let (outcome, session) = tokio::time::timeout(MEDIUM, chat)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(outcome, Outcome::Idle));
+            assert!(session.is_some());
+
+            let c = chat_ends();
+            let never = std::future::pending::<()>();
+            let chat = chat_over(c.ours, c.send, c.recv, &mut input, None, never);
+            assert!(tokio::time::timeout(IDLE, chat).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn incoming_messages_keep_a_chat_alive() {
+            let mut c = chat_ends();
+            let (_writer, mut input) = piped();
+            let start = Instant::now();
+            let never = std::future::pending::<()>();
+            let chat = chat_over(c.ours, c.send, c.recv, &mut input, Some(IDLE), never);
+            let peer = async {
+                for _ in 0..STEPS {
+                    tokio::time::sleep(STEP).await;
+                    c.to_us.send(c.theirs.seal(b"ping").unwrap()).unwrap();
+                }
+            };
+            let (ended, ()) = tokio::join!(chat, peer);
+            assert!(matches!(ended.unwrap().0, Outcome::Idle));
+            assert!(start.elapsed() >= STEP * STEPS);
+        }
+
+        #[tokio::test]
+        async fn sent_lines_keep_a_chat_alive() {
+            let mut c = chat_ends();
+            let (mut writer, mut input) = piped();
+            let start = Instant::now();
+            let never = std::future::pending::<()>();
+            let chat = chat_over(c.ours, c.send, c.recv, &mut input, Some(IDLE), never);
+            let typing = async {
+                for _ in 0..STEPS {
+                    tokio::time::sleep(STEP).await;
+                    writer.write_all(b"line\n").await.unwrap();
+                }
+            };
+            let (ended, ()) = tokio::join!(chat, typing);
+            assert!(matches!(ended.unwrap().0, Outcome::Idle));
+            assert!(start.elapsed() >= STEP * STEPS);
+            for _ in 0..STEPS {
+                let frame = c.from_us.try_recv().unwrap();
+                assert_eq!(c.theirs.open(&frame).unwrap(), b"line");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_interrupt_ends_the_chat_and_stops_the_reader() {
+            let c = chat_ends();
+            let (_writer, mut input) = piped();
+            let interrupt = async {
+                tokio::time::sleep(SHORT).await;
+                7
+            };
+            let (outcome, session) =
+                chat_over(c.ours, c.send, c.recv, &mut input, None, interrupt)
+                    .await
+                    .unwrap();
+            assert!(matches!(outcome, Outcome::Interrupted(7)));
+            assert!(session.is_some());
+            assert!(c.to_us.is_closed(), "receive half dropped");
+        }
+
+        // ---- import-root ----
+
+        /// Panics if read.
+        struct Untouched;
+
+        impl std::io::Read for Untouched {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("piped input was read")
+            }
+        }
+
+        impl std::io::BufRead for Untouched {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                panic!("piped input was read")
+            }
+            fn consume(&mut self, _: usize) {}
+        }
+
+        fn no_prompt() -> std::io::Result<String> {
+            panic!("prompted")
+        }
+
+        #[test]
+        fn read_phrase_picks_its_source() {
+            let typed = read_phrase(true, || Ok("some words".into()), Untouched).unwrap();
+            assert_eq!(typed.as_str(), "some words");
+            for piped in ["some words\nrest\n", "  some words \r\nrest", "some words"] {
+                let got = read_phrase(false, no_prompt, piped.as_bytes()).unwrap();
+                assert_eq!(got.as_str(), "some words", "{piped:?}");
+            }
+        }
+
+        #[test]
+        fn read_phrase_rejects_empty_and_oversized_input() {
+            let read = |s: &str| read_phrase(false, no_prompt, s.as_bytes());
+            let full = "a".repeat(MAX_PHRASE_LEN);
+            assert!(read(&full).is_ok());
+            assert!(read(&format!("{full}\r\n")).is_ok());
+            for bad in [
+                format!("{full}a"),
+                format!("{full}a\n"),
+                format!("{full}\r\rmore\n"),
+                String::new(),
+                " \r\n".into(),
+            ] {
+                assert!(read(&bad).is_err(), "len {}", bad.len());
+            }
+            let long = format!("{full}a");
+            assert!(read_phrase(true, || Ok(long), Untouched).is_err());
         }
     }
 }

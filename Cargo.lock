@@ -2202,7 +2202,9 @@ name = "lattice-chat-example"
 version = "0.1.0"
 dependencies = [
  "lattice",
+ "rpassword",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

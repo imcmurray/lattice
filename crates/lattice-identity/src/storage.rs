@@ -22,7 +22,9 @@
 //!
 //! Other files: `device.cert`, `root.pub`, `revocation.bin` (this root's latest
 //! [`RevocationList`]), `peers/<root peer id hex>.rev` (a bounded cache of
-//! other roots' lists, at most [`MAX_PEER_REVOCATIONS`]), `known_peers` (root
+//! other roots' lists: at most [`MAX_PEER_REVOCATIONS`] besides our own root's;
+//! a new root evicts badly named files first, then the least recently modified
+//! list of a root that is not in `known_peers`), `known_peers` (root
 //! PeerIds the user verified by comparing safety numbers: one lowercase hex id
 //! per line, sorted, at most [`MAX_KNOWN_PEERS`]; a malformed file is an error,
 //! never silently reset) and `seen_peers` (the last [`MAX_SEEN_PEERS`] roots
@@ -498,23 +500,39 @@ impl IdentityStore {
         write_atomic(&self.revocation_path(), &list.to_bytes())
     }
 
-    /// Cached lists of other roots (`peers/*.rev`), at most
-    /// [`MAX_PEER_REVOCATIONS`]. Skips unparsable, oversized or misnamed files.
-    /// The local store is trusted: lists were verified before being stored.
-    pub fn load_peer_revocations(&self) -> Result<Vec<RevocationList>> {
-        let mut names: Vec<PathBuf> = match std::fs::read_dir(self.peers_dir()) {
-            Ok(rd) => rd
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "rev"))
-                .collect(),
+    /// Every `peers/*.rev` file with its modification time, oldest first (ties
+    /// by name). A missing directory is empty.
+    fn peer_files(&self) -> Result<Vec<(std::time::SystemTime, PathBuf)>> {
+        let rd = match std::fs::read_dir(self.peers_dir()) {
+            Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(io("read peers dir", e)),
         };
-        names.sort();
-        names.truncate(MAX_PEER_REVOCATIONS);
+        let mut files: Vec<_> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "rev") && !p.is_dir())
+            .map(|p| {
+                let modified = std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (modified, p)
+            })
+            .collect();
+        files.sort();
+        Ok(files)
+    }
+
+    /// Cached lists of other roots (`peers/*.rev`), oldest modification first:
+    /// the newest [`MAX_PEER_REVOCATIONS`] + 1 (room for our own root's list
+    /// besides the others). Skips unparsable, oversized or misnamed files. The
+    /// local store is trusted: lists were verified before being stored.
+    pub fn load_peer_revocations(&self) -> Result<Vec<RevocationList>> {
         let mut out = Vec::new();
-        for p in names {
+        for (_, p) in self.peer_files()?.into_iter().rev() {
+            if out.len() > MAX_PEER_REVOCATIONS {
+                break;
+            }
             let Ok(Some(list)) = read_revocation(&p) else {
                 continue;
             };
@@ -524,16 +542,26 @@ impl IdentityStore {
             }
             out.push(list);
         }
+        out.reverse();
         Ok(out)
     }
 
     /// Cache a (caller-verified) list for another root. Overwrites only if the
-    /// new list supersedes the stored one. `Ok(false)` = not stored (not
-    /// newer, or the cap of [`MAX_PEER_REVOCATIONS`] roots is reached).
+    /// new list supersedes the stored one.
+    ///
+    /// The cap is [`MAX_PEER_REVOCATIONS`] roots, not counting the root in
+    /// `root.pub`, whose list always fits. To make room for a new root, files
+    /// with a bad name go first, then the least recently modified. Roots in
+    /// `known_peers` and the `root.pub` root are never evicted; if either file
+    /// cannot be read, only badly named files are. No secret is read.
+    ///
+    /// `Ok(true)` = written; `Ok(false)` = the stored list is the same or
+    /// newer; `Err` = I/O failure, or no room and nothing may be evicted.
     pub fn store_peer_revocation(&self, list: &RevocationList) -> Result<bool> {
         let dir = self.peers_dir();
         std::fs::create_dir_all(&dir).map_err(|e| io("create peers dir", e))?;
         let path = dir.join(format!("{}.rev", list.root()));
+        let mut victims = Vec::new();
         if path.exists() {
             if let Ok(Some(old)) = read_revocation(&path) {
                 if !list.supersedes(&old) {
@@ -541,17 +569,59 @@ impl IdentityStore {
                 }
             }
         } else {
-            let count = std::fs::read_dir(&dir)
-                .map_err(|e| io("read peers dir", e))?
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().extension().is_some_and(|x| x == "rev"))
-                .count();
-            if count >= MAX_PEER_REVOCATIONS {
-                return Ok(false);
-            }
+            victims = self.peer_victims(list.root())?;
         }
         write_atomic(&path, &list.to_bytes())?;
+        for v in victims {
+            remove_if_exists(&v)?;
+        }
         Ok(true)
+    }
+
+    /// The files to delete so that a new list for `root` fits under the cap.
+    fn peer_victims(&self, root: &PeerId) -> Result<Vec<PathBuf>> {
+        let own = self.root_public().map(|r| r.map(|r| r.peer_id()));
+        let known = self.load_known_peers();
+        let own_id = own.as_ref().ok().and_then(Option::as_ref);
+        if own_id == Some(root) {
+            return Ok(Vec::new());
+        }
+        let own_name = own_id.map(|r| format!("{r}.rev"));
+        let files: Vec<PathBuf> = self
+            .peer_files()?
+            .into_iter()
+            .map(|(_, p)| p)
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) != own_name.as_deref())
+            .collect();
+        if files.len() < MAX_PEER_REVOCATIONS {
+            return Ok(Vec::new());
+        }
+        let need = files.len() + 1 - MAX_PEER_REVOCATIONS;
+
+        let (mut victims, named): (Vec<PathBuf>, Vec<PathBuf>) =
+            files.into_iter().partition(|p| !well_named_rev(p));
+        if let (Ok(_), Ok(known)) = (&own, &known) {
+            let protected: std::collections::HashSet<String> =
+                known.iter().map(|r| format!("{r}.rev")).collect();
+            victims.extend(named.into_iter().filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !protected.contains(n))
+            }));
+        }
+        if victims.len() < need {
+            return Err(Error::Other(format!(
+                "no room for another revocation list: {MAX_PEER_REVOCATIONS} are cached and \
+                 not enough of them may be evicted"
+            )));
+        }
+        victims.truncate(need);
+        Ok(victims)
+    }
+
+    /// Delete `peers/<root>.rev`; a missing file is Ok.
+    pub fn remove_peer_revocation(&self, root: &PeerId) -> Result<()> {
+        remove_if_exists(&self.peers_dir().join(format!("{root}.rev")))
     }
 
     // --- internals ----------------------------------------------------------
@@ -886,6 +956,13 @@ fn read_revocation(path: &Path) -> Result<Option<RevocationList>> {
     }
     let b = std::fs::read(path).map_err(|e| io("read revocation file", e))?;
     RevocationList::from_bytes(&b).map(Some)
+}
+
+/// Whether the file stem is a peer id: 64 lowercase hex characters.
+fn well_named_rev(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| hex_val(b).is_some()))
 }
 
 fn remove_if_exists(path: &Path) -> Result<()> {
@@ -1397,8 +1474,11 @@ mod tests {
         }
         let root = Keypair::generate(CryptoSuite::Classical).unwrap();
         let l = root.revoke_devices(1, 0, &[]).unwrap();
-        assert!(!store.store_peer_revocation(&l).unwrap());
-        assert!(store.load_peer_revocations().unwrap().is_empty());
+        // The unparsable files are unprotected, so one makes room.
+        assert!(store.store_peer_revocation(&l).unwrap());
+        assert_eq!(store.load_peer_revocations().unwrap().len(), 1);
+        let files = std::fs::read_dir(tmp.join("peers")).unwrap().count();
+        assert_eq!(files, MAX_PEER_REVOCATIONS);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

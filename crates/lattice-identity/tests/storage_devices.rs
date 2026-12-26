@@ -242,6 +242,167 @@ fn peer_revocations() {
     assert_eq!(got[0].seq(), 6);
 }
 
+fn classical() -> Keypair {
+    Keypair::generate(CryptoSuite::Classical).unwrap()
+}
+
+fn peer_file(t: &Tmp, k: &Keypair) -> PathBuf {
+    t.0.join("peers")
+        .join(format!("{}.rev", k.public().peer_id()))
+}
+
+fn set_mtime(p: &std::path::Path, secs: u64) {
+    std::fs::File::options()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// Write `n` lists straight to `peers/`; file `i` has modification time `1000 + i`.
+fn seed(t: &Tmp, n: usize) -> Vec<Keypair> {
+    std::fs::create_dir_all(t.0.join("peers")).unwrap();
+    (0..n)
+        .map(|i| {
+            let k = classical();
+            let l = k.revoke_devices(1, 1, &[]).unwrap();
+            std::fs::write(peer_file(t, &k), l.to_bytes()).unwrap();
+            set_mtime(&peer_file(t, &k), 1000 + i as u64);
+            k
+        })
+        .collect()
+}
+
+fn store(st: &IdentityStore, k: &Keypair) -> lattice_core::Result<bool> {
+    st.store_peer_revocation(&k.revoke_devices(1, 1, &[]).unwrap())
+}
+
+fn file_count(t: &Tmp) -> usize {
+    std::fs::read_dir(t.0.join("peers")).unwrap().count()
+}
+
+#[test]
+fn full_cache_evicts_badly_named_files_first_then_oldest() {
+    let (st, t) = setup();
+    let s = seed(&t, MAX_PEER_REVOCATIONS - 2);
+    let junk = t.0.join("peers").join("junk.rev");
+    let upper = t.0.join("peers").join(format!("{}.rev", "AB".repeat(32)));
+    for p in [&junk, &upper] {
+        std::fs::write(p, b"x").unwrap();
+        set_mtime(p, 3_000_000_000);
+    }
+    let (a, b, c) = (classical(), classical(), classical());
+    assert!(store(&st, &a).unwrap());
+    assert!(store(&st, &b).unwrap());
+    assert!(peer_file(&t, &s[0]).exists(), "badly named files go first");
+    assert_eq!(file_count(&t), MAX_PEER_REVOCATIONS);
+    assert!(!junk.exists() && !upper.exists());
+    assert!(store(&st, &c).unwrap());
+    assert!(!peer_file(&t, &s[0]).exists());
+    assert!(peer_file(&t, &s[1]).exists());
+    assert_eq!(file_count(&t), MAX_PEER_REVOCATIONS);
+}
+
+#[test]
+fn eviction_skips_known_peers_and_the_stored_root() {
+    let (st, t) = setup();
+    // 256 others plus our own, which does not count.
+    let s = seed(&t, MAX_PEER_REVOCATIONS + 1);
+    std::fs::write(t.0.join("root.pub"), s[0].public().to_bytes()).unwrap();
+    st.add_known_peer(&s[1].public().peer_id()).unwrap();
+    let new = classical();
+    assert!(store(&st, &new).unwrap());
+    assert!(peer_file(&t, &s[0]).exists());
+    assert!(peer_file(&t, &s[1]).exists());
+    assert!(!peer_file(&t, &s[2]).exists());
+    assert!(peer_file(&t, &s[3]).exists());
+    assert_eq!(file_count(&t), MAX_PEER_REVOCATIONS + 1);
+}
+
+#[test]
+fn own_list_fits_beside_a_full_cache() {
+    let (st, t) = setup();
+    seed(&t, MAX_PEER_REVOCATIONS);
+    let own = classical();
+    std::fs::write(t.0.join("root.pub"), own.public().to_bytes()).unwrap();
+    assert!(store(&st, &own).unwrap());
+    assert_eq!(file_count(&t), MAX_PEER_REVOCATIONS + 1);
+    assert_eq!(
+        st.load_peer_revocations().unwrap().len(),
+        MAX_PEER_REVOCATIONS + 1
+    );
+}
+
+#[test]
+fn nothing_is_written_when_nothing_may_be_evicted() {
+    for case in ["all known", "bad known_peers", "bad root.pub"] {
+        let (st, t) = setup();
+        let s = seed(&t, MAX_PEER_REVOCATIONS);
+        match case {
+            "all known" => {
+                for k in &s {
+                    st.add_known_peer(&k.public().peer_id()).unwrap();
+                }
+            }
+            "bad known_peers" => std::fs::write(t.0.join("known_peers"), b"junk").unwrap(),
+            _ => std::fs::write(t.0.join("root.pub"), b"junk").unwrap(),
+        }
+        let new = classical();
+        assert!(store(&st, &new).is_err(), "{case}");
+        assert!(!peer_file(&t, &new).exists(), "{case}");
+        assert_eq!(file_count(&t), MAX_PEER_REVOCATIONS, "{case}");
+        // A newer list for a cached root is still stored.
+        let newer = s[0].revoke_devices(2, 1, &[]).unwrap();
+        assert!(st.store_peer_revocation(&newer).unwrap(), "{case}");
+
+        // Badly named files may be chosen even then.
+        std::fs::remove_file(peer_file(&t, &s[1])).unwrap();
+        let junk = t.0.join("peers").join("junk.rev");
+        std::fs::write(&junk, b"x").unwrap();
+        assert!(store(&st, &new).unwrap(), "{case}");
+        assert!(!junk.exists(), "{case}");
+    }
+}
+
+#[test]
+fn over_cap_directory_is_brought_down_to_the_cap() {
+    let (st, t) = setup();
+    let s = seed(&t, MAX_PEER_REVOCATIONS + 5);
+    assert!(store(&st, &classical()).unwrap());
+    assert_eq!(file_count(&t), MAX_PEER_REVOCATIONS);
+    for k in &s[..6] {
+        assert!(!peer_file(&t, k).exists());
+    }
+    assert!(peer_file(&t, &s[6]).exists());
+}
+
+#[test]
+fn load_is_oldest_first_and_keeps_the_newest() {
+    let (st, t) = setup();
+    let s = seed(&t, MAX_PEER_REVOCATIONS + 3);
+    let got: Vec<PeerId> = st
+        .load_peer_revocations()
+        .unwrap()
+        .iter()
+        .map(|l| l.root().clone())
+        .collect();
+    let want: Vec<PeerId> = s[2..].iter().map(|k| k.public().peer_id()).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn remove_peer_revocation_deletes_and_tolerates_absence() {
+    let (st, t) = setup();
+    let k = classical();
+    let id = k.public().peer_id();
+    st.remove_peer_revocation(&id).unwrap();
+    store(&st, &k).unwrap();
+    st.remove_peer_revocation(&id).unwrap();
+    assert!(!peer_file(&t, &k).exists());
+    st.remove_peer_revocation(&id).unwrap();
+}
+
 #[test]
 fn peer_revocation_cap() {
     let (st, _t) = setup();
@@ -252,12 +413,12 @@ fn peer_revocation_cap() {
             .store_peer_revocation(&r.revoke_devices(1, 1, &[]).unwrap())
             .unwrap());
     }
+    // A new root evicts an older stranger; the cache stays at the cap.
     let extra = Keypair::generate(CryptoSuite::Classical).unwrap();
-    assert!(!st
+    assert!(st
         .store_peer_revocation(&extra.revoke_devices(1, 1, &[]).unwrap())
         .unwrap());
-    assert_eq!(
-        st.load_peer_revocations().unwrap().len(),
-        MAX_PEER_REVOCATIONS
-    );
+    let got = st.load_peer_revocations().unwrap();
+    assert_eq!(got.len(), MAX_PEER_REVOCATIONS);
+    assert!(got.iter().any(|l| *l.root() == extra.public().peer_id()));
 }

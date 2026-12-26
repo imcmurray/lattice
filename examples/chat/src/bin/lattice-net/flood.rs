@@ -152,8 +152,8 @@ pub(crate) enum Verdict {
 struct Entry {
     bucket: TokenBucket,
     last_seen: Duration,
-    failures: u32,
-    window_start: Duration,
+    failures: Counter,
+    stalls: Counter,
     banned_until: Option<Duration>,
 }
 
@@ -161,12 +161,45 @@ impl Entry {
     fn banned(&self, now: Duration) -> bool {
         self.banned_until.is_some_and(|until| until > now)
     }
+
+    /// Start a ban; both counters reset.
+    fn start_ban(&mut self, now: Duration, ban_for: Duration) {
+        self.banned_until = Some(now.saturating_add(ban_for));
+        self.failures.count = 0;
+        self.stalls.count = 0;
+    }
+}
+
+/// Events counted within a window; an expired window restarts at the next event.
+struct Counter {
+    count: u32,
+    window_start: Duration,
+}
+
+impl Counter {
+    fn new(now: Duration) -> Self {
+        Self {
+            count: 0,
+            window_start: now,
+        }
+    }
+
+    /// Count one event; true iff the limit of `p` is reached.
+    fn hit(&mut self, p: &BanParams, now: Duration) -> bool {
+        if now.saturating_sub(self.window_start) > p.window {
+            self.count = 0;
+            self.window_start = now;
+        }
+        self.count = self.count.saturating_add(1);
+        self.count >= p.max_failures
+    }
 }
 
 /// Bounded per-key buckets + failure counting + bans; least-recently-seen eviction.
 pub(crate) struct KeyedLimiter<K> {
     bucket: BucketParams,
     ban: BanParams,
+    stall: BanParams,
     cap: usize,
     map: HashMap<K, Entry>,
 }
@@ -176,9 +209,16 @@ impl<K: Hash + Eq + Clone> KeyedLimiter<K> {
         Self {
             bucket,
             ban,
+            stall: ban,
             cap: cap.max(1),
             map: HashMap::new(),
         }
+    }
+
+    /// Use separate limits for stalls (the default is the failure limits).
+    pub(crate) fn with_stall_ban(mut self, stall: BanParams) -> Self {
+        self.stall = stall;
+        self
     }
 
     /// Get or create the entry for `key`, evicting the least recently seen
@@ -200,8 +240,8 @@ impl<K: Hash + Eq + Clone> KeyedLimiter<K> {
                 Entry {
                     bucket: TokenBucket::full(&self.bucket, now),
                     last_seen: now,
-                    failures: 0,
-                    window_start: now,
+                    failures: Counter::new(now),
+                    stalls: Counter::new(now),
                     banned_until: None,
                 },
             );
@@ -234,24 +274,42 @@ impl<K: Hash + Eq + Clone> KeyedLimiter<K> {
         if e.banned(now) {
             return false;
         }
-        if now.saturating_sub(e.window_start) > ban.window {
-            e.failures = 0;
-            e.window_start = now;
-        }
-        e.failures = e.failures.saturating_add(1);
-        if e.failures >= ban.max_failures {
-            e.banned_until = Some(now.saturating_add(ban.ban_for));
-            e.failures = 0;
+        if e.failures.hit(&ban, now) {
+            e.start_ban(now, ban.ban_for);
             true
         } else {
             false
         }
     }
 
-    /// Clear failures and any ban (does not create an entry).
+    /// Count a stall, which is also one ordinary failure; true iff this call
+    /// started a ban.
+    pub(crate) fn record_stall(&mut self, key: &K, now: Duration) -> bool {
+        let stall = self.stall;
+        if self.record_failure(key, now) {
+            return true;
+        }
+        let e = self.touch(key, now);
+        if e.banned(now) {
+            return false;
+        }
+        // The stall window is measured from the first counted stall.
+        if e.stalls.count == 0 {
+            e.stalls.window_start = now;
+        }
+        if e.stalls.hit(&stall, now) {
+            e.start_ban(now, stall.ban_for);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clear failures, stalls and any ban (does not create an entry).
     pub(crate) fn record_success(&mut self, key: &K) {
         if let Some(e) = self.map.get_mut(key) {
-            e.failures = 0;
+            e.failures.count = 0;
+            e.stalls.count = 0;
             e.banned_until = None;
         }
     }
@@ -433,6 +491,7 @@ pub(crate) struct Limits {
     pub endpoint: BucketParams,
     pub global: BucketParams,
     pub ban: BanParams,
+    pub stall: BanParams,
     pub max_sources: usize,
     pub max_endpoints: usize,
     pub max_verified: usize,
@@ -460,9 +519,11 @@ impl<C: Clock, S: Hash + Eq + Clone + SourceKind, E: Hash + Eq + Clone, R: Eq + 
         Self {
             shared_params: limits.shared_source,
             global_params: limits.global,
-            sources: KeyedLimiter::new(limits.source, limits.ban, limits.max_sources),
+            sources: KeyedLimiter::new(limits.source, limits.ban, limits.max_sources)
+                .with_stall_ban(limits.stall),
             shared: TokenBucket::full(&limits.shared_source, now),
-            endpoints: KeyedLimiter::new(limits.endpoint, limits.ban, limits.max_endpoints),
+            endpoints: KeyedLimiter::new(limits.endpoint, limits.ban, limits.max_endpoints)
+                .with_stall_ban(limits.stall),
             global: TokenBucket::full(&limits.global, now),
             verified: VerifiedEndpoints::new(limits.max_verified, limits.max_verified_per_root),
             drops: DropLog::new(limits.warn_interval),
@@ -519,7 +580,19 @@ impl<C: Clock, S: Hash + Eq + Clone + SourceKind, E: Hash + Eq + Clone, R: Eq + 
         }
     }
 
-    /// Successful auth: clear failures/bans for `src` (non-shared) and `ep`; if
+    /// A pre-chat step timed out. Like `record_failure`, but also counted
+    /// against the stall limit.
+    pub(crate) fn record_stall(&mut self, src: &S, ep: Option<&E>) {
+        let now = self.clock.now();
+        if !src.is_shared() {
+            self.sources.record_stall(src, now);
+        }
+        if let Some(ep) = ep {
+            self.endpoints.record_stall(ep, now);
+        }
+    }
+
+    /// Successful auth: clear failures/stalls/bans for `src` (non-shared) and `ep`; if
     /// `verified_root` is `Some`, note `ep` as verified for that root.
     pub(crate) fn record_success(&mut self, src: &S, ep: &E, verified_root: Option<R>) {
         let now = self.clock.now();
@@ -885,6 +958,7 @@ mod tests {
             endpoint: bp(2, 1000),
             global,
             ban: bans(max_failures),
+            stall: bans(max_failures),
             max_sources: 100,
             max_endpoints: 100,
             max_verified: 10,
@@ -999,5 +1073,99 @@ mod tests {
         assert_eq!(d.pending(), 0);
         assert!(d.record(DropReason::Failed, ms(10_001)).is_none());
         assert_eq!(d.pending(), 1);
+    }
+
+    // ---- 15: stalls ----
+
+    fn stall_bans() -> BanParams {
+        BanParams {
+            max_failures: 4,
+            window: ms(600_000),
+            ban_for: ms(300_000),
+        }
+    }
+
+    fn stall_guard() -> (FakeClock, G) {
+        let clock = FakeClock::new();
+        let mut l = limits(bp(100, 1), bp(100, 1), 8);
+        l.stall = stall_bans();
+        (clock.clone(), FloodGuard::new(clock, l))
+    }
+
+    /// Whether the source is banned after stalls at these times (seconds).
+    fn banned_after_stalls(at: &[u64]) -> bool {
+        let (clock, mut g) = stall_guard();
+        let mut now = 0;
+        for &t in at {
+            clock.advance(ms((t - now) * 1000));
+            now = t;
+            g.record_stall(&K::Ip(1), None);
+        }
+        g.admit_source(&K::Ip(1)) == Err(DropReason::SourceBanned)
+    }
+
+    #[test]
+    fn four_stalls_in_the_window_ban() {
+        assert!(banned_after_stalls(&[0, 15, 30, 45]));
+        assert!(banned_after_stalls(&[0, 180, 360, 540]));
+        assert!(!banned_after_stalls(&[0, 15, 30]));
+        assert!(!banned_after_stalls(&[0, 250, 500, 750]));
+    }
+
+    #[test]
+    fn success_resets_stalls_and_shared_sources_are_never_banned() {
+        let (_clock, mut g) = stall_guard();
+        for _ in 0..2 {
+            for _ in 0..3 {
+                g.record_stall(&K::Ip(1), Some(&7));
+            }
+            g.record_success(&K::Ip(1), &7, None);
+        }
+        assert_eq!(g.admit_source(&K::Ip(1)), Ok(()));
+        assert_eq!(g.admit_endpoint(&7), Ok(false));
+
+        for _ in 0..4 {
+            g.record_stall(&K::Shared, Some(&8));
+        }
+        assert_eq!(g.admit_source(&K::Shared), Ok(()));
+        assert_eq!(g.admit_endpoint(&8), Err(DropReason::EndpointBanned));
+    }
+
+    #[test]
+    fn a_stall_counts_as_a_failure_and_a_ban_resets_both_counters() {
+        let failures = BanParams {
+            max_failures: 8,
+            window: ms(60_000),
+            ban_for: ms(10),
+        };
+        let stalls = BanParams {
+            ban_for: ms(10),
+            ..stall_bans()
+        };
+        let new = || KeyedLimiter::new(bp(100, 1), failures, 10).with_stall_ban(stalls);
+
+        // 3 stalls and 5 failures are 8 failures.
+        let mut l = new();
+        for _ in 0..3 {
+            assert!(!l.record_stall(&"a", ms(0)));
+        }
+        for _ in 0..4 {
+            assert!(!l.record_failure(&"a", ms(0)));
+        }
+        assert!(l.record_failure(&"a", ms(0)));
+
+        // A ban from stalls forgets the failures and the stalls.
+        let mut l = new();
+        for _ in 0..3 {
+            assert!(!l.record_stall(&"a", ms(0)));
+        }
+        assert!(l.record_stall(&"a", ms(0)));
+        for _ in 0..3 {
+            assert!(!l.record_stall(&"a", ms(20)));
+        }
+        for _ in 0..4 {
+            assert!(!l.record_failure(&"a", ms(20)));
+        }
+        assert!(!l.is_banned(&"a", ms(21)));
     }
 }
