@@ -17,6 +17,9 @@
 //! rejects any frame whose declared length exceeds 64 KiB ([`MAX_FRAME_LEN`])
 //! before allocating, and tickets longer than [`MAX_TICKET_LEN`] are rejected
 //! before decoding.
+//!
+//! The text of an [`Error::Transport`] can include remote-supplied text (for
+//! example a QUIC close reason), so callers must escape it before display.
 
 use iroh::endpoint::presets;
 use iroh::endpoint::Connection as IrohConnection;
@@ -38,6 +41,8 @@ pub const TICKET_VERSION: u8 = 3;
 /// Not enforced by [`encode_ticket`].
 pub const COMPACT_TICKET_MAX_LEN: usize = 1024;
 
+/// `e` can carry remote-supplied text (for example a QUIC close reason); it is
+/// kept raw, so callers must escape the resulting error before display.
 fn terr(ctx: &str, e: impl core::fmt::Display) -> Error {
     Error::Transport(format!("{ctx}: {e}"))
 }

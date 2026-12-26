@@ -19,3 +19,5 @@ path = "src/main.rs"
 [dependencies]
 lattice = { path = "../../crates/lattice", features = ["iroh", "storage"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "time", "sync"] }
+rpassword = "7"
+zeroize = "1"

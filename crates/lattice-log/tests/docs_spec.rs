@@ -218,6 +218,50 @@ fn design_documents_flood_limits() {
 }
 
 #[test]
+fn docs_describe_slot_cache_and_output_rules() {
+    let d = collapsed("DESIGN.md");
+    for need in [
+        "UNVERIFIED_IDLE_TIMEOUT",
+        "MAX_STALLS_BEFORE_BAN",
+        "STALL_WINDOW",
+    ] {
+        assert!(d.contains(need), "DESIGN.md missing {need:?}");
+    }
+    let s = collapsed("SECURITY.md").to_lowercase();
+    for need in [
+        "idle limit",
+        "evicts the least recently used list",
+        "escaped",
+    ] {
+        assert!(s.contains(need), "SECURITY.md missing {need:?}");
+    }
+}
+
+#[test]
+fn docs_state_cache_corrections_and_residuals() {
+    let d = collapsed("DESIGN.md");
+    for need in [
+        "idle unverified peer may reconnect",
+        "more than 256 known peers",
+        "file modification times",
+        "256 roots plus our own",
+    ] {
+        assert!(d.contains(need), "DESIGN.md missing {need:?}");
+    }
+    assert!(!d.contains("phrase on stdin"));
+    assert!(!d.contains("bounded to 256 roots)"));
+    let s = collapsed("SECURITY.md");
+    for need in [
+        "256 roots plus our own",
+        "forgets its revocations",
+        "reloads `revocation.bin`",
+        "between chats",
+    ] {
+        assert!(s.contains(need), "SECURITY.md missing {need:?}");
+    }
+}
+
+#[test]
 fn security_md_documents_flood_limits_and_ticket_edit() {
     let raw = collapsed("SECURITY.md");
     let s = raw.to_lowercase();
