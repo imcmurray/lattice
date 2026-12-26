@@ -4,15 +4,20 @@
 //! Persists BIP39 mnemonics so a device keeps a stable identity across runs,
 //! without leaving them in plaintext. A store holds two secret slots:
 //!
-//! - **root** — the recoverable root identity (account `identity-mnemonic` /
-//!   `identity.age`). Needed only to issue/renew device certs and revocation
-//!   lists; it can be removed from the store with [`IdentityStore::forget_root`]
-//!   and restored from its phrase with [`IdentityStore::import_root`].
-//! - **device** — the everyday Hybrid key (account `device-mnemonic` /
-//!   `device.age`) plus its root-signed [`DeviceCert`] (`device.cert`) and the
-//!   root's public identity (`root.pub`). The device mnemonic is never shown.
+//! - **root** — the recoverable root identity (keychain account
+//!   `identity-mnemonic-<hex>` / `identity.age`). Needed only to issue/renew
+//!   device certs and revocation lists; it can be removed from the store with
+//!   [`IdentityStore::forget_root`] and restored from its phrase with
+//!   [`IdentityStore::import_root`].
+//! - **device** — the everyday Hybrid key (keychain account
+//!   `device-mnemonic-<hex>` / `device.age`) plus its root-signed
+//!   [`DeviceCert`] (`device.cert`) and the root's public identity
+//!   (`root.pub`). The device mnemonic is never shown.
 //!
-//! Two backends, recorded in `<dir>/config.toml` and shared by both slots:
+//! Two backends, recorded in `<dir>/config.toml` and shared by both slots. Only
+//! a missing `config.toml` means that no backend is recorded; one that cannot be
+//! read, does not parse or names no known backend is an error, and nothing is
+//! touched.
 //!
 //! - **Keyring (primary):** the OS keychain (macOS Keychain, Windows Credential
 //!   Manager, Linux Secret Service), service `lattice`. Seamless, no passphrase.
@@ -29,13 +34,36 @@
 //! per line, sorted, at most [`MAX_KNOWN_PEERS`]; a malformed file is an error,
 //! never silently reset) and `seen_peers` (the last [`MAX_SEEN_PEERS`] roots
 //! that authenticated, oldest first; a convenience cache that never marks
-//! anyone verified, replaced if malformed). Both are written atomically
-//! (temp file + rename, mode 0600), so readers never see a torn file; two
+//! anyone verified, replaced if malformed).
+//!
+//! Files are written atomically and durably (temp file, sync, rename, then on
+//! Unix a directory sync; mode 0600), so readers never see a torn file; two
 //! simultaneous writers are last-writer-wins and may lose one update (no
 //! locking).
 //!
-//! A legacy plaintext `<dir>/identity` file is migrated on first load:
-//! re-encrypted under the new scheme, then deleted (no `.bak` copy).
+//! # Keychain accounts
+//!
+//! Entries are per store directory. An account is the slot name
+//! (`identity-mnemonic` or `device-mnemonic`), `-`, and the hex of
+//! `BLAKE3("lattice-keychain-account-v1" ‖ canonical directory path)`. After
+//! the directory is moved or renamed its keychain secrets are no longer found:
+//! restore the root with `lattice-net import-root`, and a new device key is
+//! made.
+//!
+//! An entry under the slot name alone is also read when there is no per-store
+//! entry. It is used only if it belongs to this store (its PeerId matches
+//! `root.pub` or `device.cert`), and a load then moves it to the per-store
+//! account. A keyring store with neither file uses such a root entry without
+//! moving it. A save never overwrites a per-store entry holding a different
+//! secret, except a device entry that matches the current `device.cert`.
+//!
+//! # Plaintext `identity` file
+//!
+//! With no root stored and no backend recorded, a plaintext `<dir>/identity`
+//! file is migrated on first load: re-encrypted under the new scheme, then
+//! deleted (no `.bak` copy). If a root is stored, a load deletes the file when
+//! it holds the same mnemonic and fails otherwise. With a recorded backend and
+//! no stored root, a load fails.
 //!
 //! Keyring errors other than "no entry" are fatal (fail closed): nothing is
 //! generated or written. With a recorded keyring backend a failure to save a
@@ -60,6 +88,7 @@ use lattice_core::{CryptoSuite, Error, Identity, PeerId, Result, Verify};
 const KEYRING_SERVICE: &str = "lattice";
 const KEYRING_USER: &str = "identity-mnemonic";
 const KEYRING_DEVICE_USER: &str = "device-mnemonic";
+const KEYRING_ACCOUNT_DOMAIN: &[u8] = b"lattice-keychain-account-v1";
 
 /// Max number of per-root peer revocation files under `<dir>/peers/`.
 pub const MAX_PEER_REVOCATIONS: usize = 256;
@@ -110,7 +139,8 @@ enum Slot {
 }
 
 impl Slot {
-    fn account(self) -> &'static str {
+    /// The account name without a store suffix.
+    fn old_account(self) -> &'static str {
         match self {
             Slot::Root => KEYRING_USER,
             Slot::Device => KEYRING_DEVICE_USER,
@@ -127,6 +157,9 @@ impl Slot {
 /// Keychain operations, injectable so fail-closed behaviour is testable
 /// without a keychain. All take the keyring account name.
 struct Kr<'a> {
+    /// Whether a store with no recorded backend, or an age store, may use the
+    /// keychain.
+    enabled: bool,
     load: &'a dyn Fn(&str) -> Result<Option<Zeroizing<String>>>,
     save: &'a dyn Fn(&str, &str) -> bool,
     delete: &'a dyn Fn(&str) -> Result<()>,
@@ -134,10 +167,18 @@ struct Kr<'a> {
 
 fn real_kr() -> Kr<'static> {
     Kr {
+        enabled: keyring_enabled(),
         load: &keyring_load,
         save: &keyring_save,
         delete: &keyring_delete,
     }
+}
+
+/// A stored secret.
+struct Found {
+    phrase: Zeroizing<String>,
+    /// It is in an entry without a store suffix that a load should move.
+    movable: bool,
 }
 
 /// A per-directory identity store.
@@ -196,6 +237,7 @@ impl IdentityStore {
     }
 
     fn load_or_create_with(&self, suite: CryptoSuite, kr: &Kr) -> Result<LoadedIdentity> {
+        self.read_config()?;
         std::fs::create_dir_all(&self.dir).map_err(|e| io("create dir", e))?;
         if let Some(loaded) = self.load_existing_root(suite, kr)? {
             return Ok(loaded);
@@ -232,41 +274,21 @@ impl IdentityStore {
     }
 
     fn load_existing_root(&self, suite: CryptoSuite, kr: &Kr) -> Result<Option<LoadedIdentity>> {
-        let cfg = self.read_config();
-
-        // Migrate a legacy plaintext mnemonic (only if nothing is stored yet).
+        let cfg = self.read_config()?;
         let legacy = self.legacy_path();
-        if cfg.backend.is_none() && legacy.exists() {
-            let phrase = Zeroizing::new(
-                std::fs::read_to_string(&legacy)
-                    .map_err(|e| io("read legacy identity", e))?
-                    .trim()
-                    .to_string(),
-            );
-            let keypair = Keypair::from_mnemonic(suite, &phrase)?;
-            self.check_root_pub(keypair.public())?;
-            let backend = self.persist_slot(Slot::Root, &phrase, kr)?;
-            std::fs::remove_file(&legacy).map_err(|e| {
-                Error::Other(format!(
-                    "remove legacy plaintext identity {}: {e}",
-                    legacy.display()
-                ))
-            })?;
-            self.ensure_root_pub(keypair.public())?;
-            return Ok(Some(LoadedIdentity {
-                keypair,
-                backend,
-                created: false,
-                migrated: true,
-            }));
-        }
+        let has_plaintext = legacy.exists();
 
         // Load an existing identity.
-        if let Some(phrase) = self.try_load_slot(Slot::Root, &cfg, kr)? {
-            let keypair = Keypair::from_mnemonic(suite, &phrase)?;
+        if let Some(found) = self.find_slot(Slot::Root, &cfg, kr)? {
+            let keypair = Keypair::from_mnemonic(suite, &found.phrase)?;
             self.check_root_pub(keypair.public())?;
+            if has_plaintext {
+                self.check_plaintext(&found.phrase)?;
+                self.remove_plaintext()?;
+            }
             self.ensure_root_pub(keypair.public())?;
             let backend = self.backend_of(Slot::Root, &cfg);
+            self.move_entry(Slot::Root, &found, kr);
             return Ok(Some(LoadedIdentity {
                 keypair,
                 backend,
@@ -274,7 +296,30 @@ impl IdentityStore {
                 migrated: false,
             }));
         }
-        Ok(None)
+
+        if !has_plaintext {
+            return Ok(None);
+        }
+        if cfg.backend.is_some() {
+            return Err(self.plaintext_without_root());
+        }
+
+        // Migrate the plaintext mnemonic.
+        let raw = Zeroizing::new(
+            std::fs::read_to_string(&legacy).map_err(|e| io("read legacy identity", e))?,
+        );
+        let phrase = raw.trim();
+        let keypair = Keypair::from_mnemonic(suite, phrase)?;
+        self.check_root_pub(keypair.public())?;
+        let backend = self.persist_slot(Slot::Root, phrase, kr)?;
+        self.remove_plaintext()?;
+        self.ensure_root_pub(keypair.public())?;
+        Ok(Some(LoadedIdentity {
+            keypair,
+            backend,
+            created: false,
+            migrated: true,
+        }))
     }
 
     /// Whether a root secret is stored. Age backend: whether `identity.age`
@@ -285,7 +330,7 @@ impl IdentityStore {
     }
 
     fn has_root_with(&self, kr: &Kr) -> Result<bool> {
-        let cfg = self.read_config();
+        let cfg = self.read_config()?;
         if cfg.backend.is_none() && self.legacy_path().exists() {
             return Ok(true);
         }
@@ -306,15 +351,18 @@ impl IdentityStore {
     /// device, cert, `root.pub`, revocation files and `config.toml` intact.
     /// Back up the recovery phrase first: this is irreversible.
     ///
+    /// Keychain deletes cover this store's root entry, and a root entry without
+    /// a store suffix only if it belongs to this store.
+    ///
     /// For an age-file store with the keyring enabled, a leftover keyring root
     /// entry (from an earlier keyring run) is deleted too. If that delete fails,
     /// the files are still removed and an error naming the stale entry is returned.
     pub fn forget_root(&self) -> Result<()> {
-        self.forget_root_with(&real_kr(), keyring_enabled())
+        self.forget_root_with(&real_kr())
     }
 
-    fn forget_root_with(&self, kr: &Kr, keyring_on: bool) -> Result<()> {
-        let cfg = self.read_config();
+    fn forget_root_with(&self, kr: &Kr) -> Result<()> {
+        let cfg = self.read_config()?;
         let device_ok = self.slot_present(Slot::Device, &cfg, kr)?
             && self.cert_path().exists()
             && self.root_pub_path().exists();
@@ -325,31 +373,46 @@ impl IdentityStore {
                     .into(),
             ));
         }
-        if cfg.backend == Some(StorageBackend::Keyring) || (cfg.backend.is_none() && keyring_on) {
-            (kr.delete)(Slot::Root.account())?;
+        if cfg.backend == Some(StorageBackend::Keyring) || (cfg.backend.is_none() && kr.enabled) {
+            self.delete_root_entries(kr).map_err(|(_, e)| e)?;
         }
         // An age-file store may still have a root entry in the keyring; delete it
         // too, but never let a keyring failure leave identity.age in place.
-        let stale_keyring = if cfg.backend == Some(StorageBackend::AgeFile) && keyring_on {
-            (kr.delete)(Slot::Root.account())
+        let stale_keyring = if cfg.backend == Some(StorageBackend::AgeFile) && kr.enabled {
+            self.delete_root_entries(kr)
         } else {
             Ok(())
         };
         remove_if_exists(&self.age_path(Slot::Root))?;
         remove_if_exists(&self.legacy_path())?;
-        if let Err(e) = stale_keyring {
+        if let Err((account, e)) = stale_keyring {
             return Err(Error::Other(format!(
-                "the root file was removed, but the keyring entry `{}` could not be deleted: \
-                 {e}; remove it manually with your OS keychain tool",
-                Slot::Root.account()
+                "the root file was removed, but the keyring entry `{account}` could not be \
+                 deleted: {e}; remove it manually with your OS keychain tool"
             )));
+        }
+        Ok(())
+    }
+
+    /// Delete this store's root entry, then the one without a store suffix if it
+    /// belongs here. An error carries the account it concerns.
+    fn delete_root_entries(&self, kr: &Kr) -> std::result::Result<(), (String, Error)> {
+        let old = Slot::Root.old_account();
+        let account = self.account(Slot::Root).map_err(|e| (old.to_string(), e))?;
+        (kr.delete)(&account).map_err(|e| (account, e))?;
+        let old_err = |e| (old.to_string(), e);
+        if let Some(phrase) = (kr.load)(old).map_err(old_err)? {
+            if self.belongs(Slot::Root, &phrase).map_err(old_err)? {
+                (kr.delete)(old).map_err(old_err)?;
+            }
         }
         Ok(())
     }
 
     /// Restore the root from its recovery phrase. Errors on an invalid phrase,
     /// or if this store belongs to / holds a different root. Importing the same
-    /// root twice is fine.
+    /// root twice is fine. A plaintext `identity` file must hold the same
+    /// mnemonic (it is then deleted), else nothing is written.
     pub fn import_root(&self, suite: CryptoSuite, phrase: &str) -> Result<LoadedIdentity> {
         self.import_root_with(suite, phrase, &real_kr())
     }
@@ -360,6 +423,7 @@ impl IdentityStore {
         phrase: &str,
         kr: &Kr,
     ) -> Result<LoadedIdentity> {
+        let cfg = self.read_config()?;
         let keypair = Keypair::from_mnemonic(suite, phrase)?;
         let pid = keypair.peer_id();
         if let Some(existing) = self.root_public()? {
@@ -370,19 +434,26 @@ impl IdentityStore {
                 )));
             }
         }
+        let has_plaintext = self.legacy_path().exists();
+        if has_plaintext {
+            self.check_plaintext(keypair.mnemonic())?;
+        }
         std::fs::create_dir_all(&self.dir).map_err(|e| io("create dir", e))?;
-        let cfg = self.read_config();
-        let backend = if let Some(stored) = self.try_load_slot(Slot::Root, &cfg, kr)? {
-            if Keypair::from_mnemonic(suite, &stored)?.peer_id() != pid {
+        let backend = if let Some(found) = self.find_slot(Slot::Root, &cfg, kr)? {
+            if Keypair::from_mnemonic(suite, &found.phrase)?.peer_id() != pid {
                 return Err(Error::Other(
                     "a different root identity is already stored here".into(),
                 ));
             }
+            self.move_entry(Slot::Root, &found, kr);
             self.backend_of(Slot::Root, &cfg)
         } else {
             self.persist_slot(Slot::Root, keypair.mnemonic(), kr)?
         };
         self.ensure_root_pub(keypair.public())?;
+        if has_plaintext {
+            self.remove_plaintext()?;
+        }
         Ok(LoadedIdentity {
             keypair,
             backend,
@@ -393,37 +464,50 @@ impl IdentityStore {
 
     // --- device -------------------------------------------------------------
 
-    /// Load the device key, cert and root public identity. Never touches the
-    /// root secret. `Ok(None)` if no device secret is stored; `Err` if one is
-    /// but the cert / `root.pub` are missing, unparsable or inconsistent.
-    /// Expiry is not checked (the caller decides).
+    /// Load the device key, cert and root public identity. `Ok(None)` if no
+    /// device secret is stored; `Err` if one is but the cert / `root.pub` are
+    /// missing, unparsable or inconsistent. Expiry is not checked (the caller
+    /// decides).
+    ///
+    /// The root secret is read only if a plaintext `identity` file exists: the
+    /// file is deleted if it holds the stored root's mnemonic, and this fails
+    /// if it does not or no root is stored. With no recorded backend and no
+    /// device secret the file is left for the root load to migrate.
     pub fn load_device(&self, suite: CryptoSuite) -> Result<Option<LoadedDevice>> {
         self.load_device_with(suite, &real_kr())
     }
 
     fn load_device_with(&self, suite: CryptoSuite, kr: &Kr) -> Result<Option<LoadedDevice>> {
-        let cfg = self.read_config();
-        let Some(phrase) = self.try_load_slot(Slot::Device, &cfg, kr)? else {
+        let cfg = self.read_config()?;
+        let found = self.find_slot(Slot::Device, &cfg, kr)?;
+        if self.legacy_path().exists() && (cfg.backend.is_some() || found.is_some()) {
+            self.settle_plaintext(suite, &cfg, kr)?;
+        }
+        let Some(found) = found else {
             return Ok(None);
         };
-        let keypair = Keypair::from_mnemonic(suite, &phrase)?;
+        let keypair = Keypair::from_mnemonic(suite, &found.phrase)?;
         let cert_bytes = std::fs::read(self.cert_path()).map_err(|e| io("read device.cert", e))?;
         let cert = DeviceCert::from_bytes(&cert_bytes)?;
         let root = self
             .root_public()?
             .ok_or_else(|| Error::Other("device key present but root.pub is missing".into()))?;
         check_device_consistency(&keypair, &cert, &root)?;
+        let backend = self.backend_of(Slot::Device, &cfg);
+        self.move_entry(Slot::Device, &found, kr);
         Ok(Some(LoadedDevice {
             keypair,
             cert,
             root,
-            backend: self.backend_of(Slot::Device, &cfg),
+            backend,
         }))
     }
 
     /// Persist a device key with its cert and the root's public identity.
     /// Validates consistency first (nothing is written on error). Replacing the
-    /// device key with a different one is allowed.
+    /// device key with a different one is allowed. With the keychain, this
+    /// store's device entry is replaced only if it matches the current
+    /// `device.cert`; any other different secret there is an error.
     pub fn store_device(
         &self,
         device: &Keypair,
@@ -440,11 +524,14 @@ impl IdentityStore {
         root: &PublicIdentity,
         kr: &Kr,
     ) -> Result<StorageBackend> {
+        let cfg = self.read_config()?;
         check_device_consistency(device, cert, root)?;
         std::fs::create_dir_all(&self.dir).map_err(|e| io("create dir", e))?;
-        let cfg = self.read_config();
-        let same = match self.try_load_slot(Slot::Device, &cfg, kr)? {
-            Some(stored) => *stored == device.mnemonic(),
+        let same = match self.find_slot(Slot::Device, &cfg, kr)? {
+            Some(found) => {
+                self.move_entry(Slot::Device, &found, kr);
+                *found.phrase == device.mnemonic()
+            }
             None => false,
         };
         let backend = if same {
@@ -654,43 +741,173 @@ impl IdentityStore {
         })
     }
 
-    fn try_load_slot(
-        &self,
-        slot: Slot,
-        cfg: &Config,
-        kr: &Kr,
-    ) -> Result<Option<Zeroizing<String>>> {
-        match cfg.backend {
-            Some(StorageBackend::Keyring) => (kr.load)(slot.account()),
-            Some(StorageBackend::AgeFile) => {
-                if self.age_path(slot).exists() {
-                    Ok(Some(self.age_load(slot)?))
-                } else {
-                    Ok(None)
-                }
-            }
-            None => {
-                // No recorded backend: probe keychain, then an age file.
-                if keyring_enabled() {
-                    if let Some(p) = (kr.load)(slot.account())? {
-                        return Ok(Some(p));
-                    }
-                }
-                if self.age_path(slot).exists() {
-                    return Ok(Some(self.age_load(slot)?));
-                }
-                Ok(None)
-            }
+    fn dir_or_current(&self) -> &Path {
+        if self.dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &self.dir
         }
     }
 
-    /// Like `try_load_slot` but never decrypts (no passphrase).
+    /// This store's keychain account for `slot`. The directory must exist.
+    fn account(&self, slot: Slot) -> Result<String> {
+        let dir = self.dir_or_current();
+        let path =
+            std::fs::canonicalize(dir).map_err(|e| io(&format!("resolve {}", dir.display()), e))?;
+        let mut h = blake3::Hasher::new();
+        h.update(KEYRING_ACCOUNT_DOMAIN);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            h.update(path.as_os_str().as_bytes());
+        }
+        #[cfg(not(unix))]
+        h.update(path.to_string_lossy().as_bytes());
+        Ok(format!("{}-{}", slot.old_account(), h.finalize().to_hex()))
+    }
+
+    /// The keychain secret for `slot`: this store's entry, else the one without
+    /// a store suffix if it is this store's. Changes nothing.
+    fn keychain_find(&self, slot: Slot, cfg: &Config, kr: &Kr) -> Result<Option<Found>> {
+        if matches!(
+            std::fs::metadata(self.dir_or_current()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return Ok(None);
+        }
+        if let Some(phrase) = (kr.load)(&self.account(slot)?)? {
+            return Ok(Some(Found {
+                phrase,
+                movable: false,
+            }));
+        }
+        if !self.root_pub_path().exists() && !self.cert_path().exists() {
+            // Nothing to compare with: only a keyring store's root is used, and
+            // it stays where it is.
+            if slot != Slot::Root || cfg.backend != Some(StorageBackend::Keyring) {
+                return Ok(None);
+            }
+            return Ok((kr.load)(slot.old_account())?.map(|phrase| Found {
+                phrase,
+                movable: false,
+            }));
+        }
+        match (kr.load)(slot.old_account())? {
+            Some(phrase) if self.belongs(slot, &phrase)? => Ok(Some(Found {
+                phrase,
+                movable: true,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether `phrase` is this store's secret for `slot`, judged by `root.pub`
+    /// and `device.cert`.
+    fn belongs(&self, slot: Slot, phrase: &str) -> Result<bool> {
+        let id_under = |suite| {
+            Keypair::from_mnemonic(suite, phrase)
+                .ok()
+                .map(|k| k.peer_id())
+        };
+        Ok(match slot {
+            Slot::Root => {
+                if let Some(root) = self.root_public()? {
+                    id_under(root.suite()) == Some(root.peer_id())
+                } else if let Some(cert) = self.device_cert()? {
+                    [CryptoSuite::Classical, CryptoSuite::Hybrid]
+                        .into_iter()
+                        .any(|s| id_under(s).as_ref() == Some(cert.root()))
+                } else {
+                    false
+                }
+            }
+            Slot::Device => match self.device_cert()? {
+                Some(cert) => id_under(cert.device().suite()) == Some(cert.device().peer_id()),
+                None => false,
+            },
+        })
+    }
+
+    fn device_cert(&self) -> Result<Option<DeviceCert>> {
+        match std::fs::read(self.cert_path()) {
+            Ok(b) => Ok(Some(DeviceCert::from_bytes(&b)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io("read device.cert", e)),
+        }
+    }
+
+    /// Move a secret to this store's account. The old entry is deleted only
+    /// once the new one reads back identical; a failure leaves it in place.
+    fn move_entry(&self, slot: Slot, found: &Found, kr: &Kr) {
+        if !found.movable {
+            return;
+        }
+        let Ok(account) = self.account(slot) else {
+            return;
+        };
+        if !(kr.save)(&account, &found.phrase) {
+            return;
+        }
+        match (kr.load)(&account) {
+            Ok(Some(back)) if *back == *found.phrase => {
+                let _ = (kr.delete)(slot.old_account());
+            }
+            // A differing copy would be read ahead of the old entry.
+            Ok(Some(_)) => {
+                let _ = (kr.delete)(&account);
+            }
+            _ => {}
+        }
+    }
+
+    /// Save to this store's account without overwriting a different secret,
+    /// other than a device one that matches `device.cert`. `Ok(false)` means
+    /// the keychain did not accept the save.
+    fn keychain_save(&self, slot: Slot, mnemonic: &str, kr: &Kr) -> Result<bool> {
+        let account = self.account(slot)?;
+        if let Some(existing) = (kr.load)(&account)? {
+            if same_mnemonic(&existing, mnemonic) {
+                return Ok(true);
+            }
+            if slot != Slot::Device || !self.belongs(slot, &existing)? {
+                return Err(Error::Other(format!(
+                    "the keychain entry `{account}` holds a different secret; remove that entry \
+                     or use another LATTICE_DIR"
+                )));
+            }
+        }
+        Ok((kr.save)(&account, mnemonic))
+    }
+
+    fn find_slot(&self, slot: Slot, cfg: &Config, kr: &Kr) -> Result<Option<Found>> {
+        match cfg.backend {
+            Some(StorageBackend::Keyring) => return self.keychain_find(slot, cfg, kr),
+            Some(StorageBackend::AgeFile) => {}
+            // No recorded backend: probe keychain, then an age file.
+            None => {
+                if kr.enabled {
+                    if let Some(found) = self.keychain_find(slot, cfg, kr)? {
+                        return Ok(Some(found));
+                    }
+                }
+            }
+        }
+        if !self.age_path(slot).exists() {
+            return Ok(None);
+        }
+        Ok(Some(Found {
+            phrase: self.age_load(slot)?,
+            movable: false,
+        }))
+    }
+
+    /// Like `find_slot` but never decrypts (no passphrase).
     fn slot_present(&self, slot: Slot, cfg: &Config, kr: &Kr) -> Result<bool> {
         match cfg.backend {
-            Some(StorageBackend::Keyring) => Ok((kr.load)(slot.account())?.is_some()),
+            Some(StorageBackend::Keyring) => Ok(self.keychain_find(slot, cfg, kr)?.is_some()),
             Some(StorageBackend::AgeFile) => Ok(self.age_path(slot).exists()),
             None => {
-                if keyring_enabled() && (kr.load)(slot.account())?.is_some() {
+                if kr.enabled && self.keychain_find(slot, cfg, kr)?.is_some() {
                     return Ok(true);
                 }
                 Ok(self.age_path(slot).exists())
@@ -698,12 +915,60 @@ impl IdentityStore {
         }
     }
 
+    /// Error unless the plaintext `identity` file holds the mnemonic `phrase`.
+    fn check_plaintext(&self, phrase: &str) -> Result<()> {
+        let path = self.legacy_path();
+        let matches = std::fs::read_to_string(&path)
+            .map(Zeroizing::new)
+            .is_ok_and(|s| same_mnemonic(&s, phrase));
+        if matches {
+            return Ok(());
+        }
+        Err(Error::Other(format!(
+            "{} does not match the root identity; if you still need it keep a copy somewhere \
+             safe, then move the file out of the store directory or delete it, and run again",
+            path.display()
+        )))
+    }
+
+    fn plaintext_without_root(&self) -> Error {
+        Error::Other(format!(
+            "{} exists but no root identity is stored; run `lattice-net import-root` with that \
+             phrase (which removes the file), or move the file away",
+            self.legacy_path().display()
+        ))
+    }
+
+    fn remove_plaintext(&self) -> Result<()> {
+        let path = self.legacy_path();
+        std::fs::remove_file(&path).map_err(|e| {
+            Error::Other(format!(
+                "remove legacy plaintext identity {}: {e}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Delete the plaintext file once it is shown to hold the stored root.
+    fn settle_plaintext(&self, suite: CryptoSuite, cfg: &Config, kr: &Kr) -> Result<()> {
+        let Some(found) = self.find_slot(Slot::Root, cfg, kr)? else {
+            return Err(self.plaintext_without_root());
+        };
+        let suite = self.root_public()?.map_or(suite, |r| r.suite());
+        let keypair = Keypair::from_mnemonic(suite, &found.phrase)?;
+        self.check_root_pub(keypair.public())?;
+        self.check_plaintext(&found.phrase)?;
+        self.remove_plaintext()?;
+        self.move_entry(Slot::Root, &found, kr);
+        Ok(())
+    }
+
     /// Store a slot's mnemonic under the recorded backend (failing closed), or
     /// choose one (keychain if available, else age file) and record it.
     fn persist_slot(&self, slot: Slot, mnemonic: &str, kr: &Kr) -> Result<StorageBackend> {
-        match self.read_config().backend {
+        match self.read_config()?.backend {
             Some(StorageBackend::Keyring) => {
-                if (kr.save)(slot.account(), mnemonic) {
+                if self.keychain_save(slot, mnemonic, kr)? {
                     Ok(StorageBackend::Keyring)
                 } else {
                     Err(Error::Other(
@@ -718,7 +983,7 @@ impl IdentityStore {
                 Ok(StorageBackend::AgeFile)
             }
             None => {
-                if keyring_enabled() && (kr.save)(slot.account(), mnemonic) {
+                if kr.enabled && self.keychain_save(slot, mnemonic, kr)? {
                     self.write_config(StorageBackend::Keyring)?;
                     Ok(StorageBackend::Keyring)
                 } else {
@@ -735,8 +1000,7 @@ impl IdentityStore {
         let recipient = age::scrypt::Recipient::new(secret(&pass));
         let ct = age::encrypt(&recipient, mnemonic.as_bytes())
             .map_err(|e| Error::Crypto(format!("age encrypt: {e}")))?;
-        write_file_0600(&self.age_path(slot), &ct)?;
-        Ok(())
+        write_atomic(&self.age_path(slot), &ct)
     }
 
     fn age_load(&self, slot: Slot) -> Result<Zeroizing<String>> {
@@ -751,11 +1015,26 @@ impl IdentityStore {
             .map_err(|_| Error::Crypto("stored identity is not valid UTF-8".into()))
     }
 
-    fn read_config(&self) -> Config {
-        std::fs::read_to_string(self.config_path())
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default()
+    /// Only a missing file means "no backend recorded".
+    fn read_config(&self) -> Result<Config> {
+        let path = self.config_path();
+        let bad = |why: String| {
+            Error::Other(format!(
+                "{}: {why}; restore the file, or if it is damaged fix the \
+                 `backend = \"keyring\"` / `backend = \"age-file\"` line",
+                path.display()
+            ))
+        };
+        let s = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) => return Err(bad(format!("cannot read: {e}"))),
+        };
+        let cfg: Config = toml::from_str(&s).map_err(|e| bad(format!("invalid: {e}")))?;
+        if cfg.backend.is_none() {
+            return Err(bad("no `backend` value".into()));
+        }
+        Ok(cfg)
     }
 
     fn write_config(&self, backend: StorageBackend) -> Result<()> {
@@ -763,7 +1042,7 @@ impl IdentityStore {
             backend: Some(backend),
         };
         let s = toml::to_string(&cfg).map_err(|e| Error::Other(format!("config encode: {e}")))?;
-        std::fs::write(self.config_path(), s).map_err(|e| io("write config", e))
+        write_atomic(&self.config_path(), s.as_bytes())
     }
 }
 
@@ -973,13 +1252,52 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-/// Write via a temp file in the same directory, then rename into place.
+/// Whether both parse as BIP39 mnemonics and are the same one.
+fn same_mnemonic(a: &str, b: &str) -> bool {
+    matches!(
+        (bip39::Mnemonic::parse(a), bip39::Mnemonic::parse(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// Write durably via a synced temp file in the same directory, renamed into
+/// place.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_with(path, bytes, &mut std::fs::File::sync_all)
+}
+
+/// [`write_atomic`] with the sync injected: it is called on the temp file, then
+/// (Unix) on the parent directory after the rename.
+fn write_atomic_with(
+    path: &Path,
+    bytes: &[u8],
+    sync: &mut dyn FnMut(&std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    write_file_0600(&tmp, bytes)?;
-    std::fs::rename(&tmp, path).map_err(|e| io("rename into place", e))
+    let written = write_synced_0600(&tmp, bytes, sync)
+        .map_err(|e| io(&format!("write {}", tmp.display()), e))
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| io("rename into place", e)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written?;
+    #[cfg(unix)]
+    {
+        use std::io::ErrorKind::{InvalidInput, Unsupported};
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        match std::fs::File::open(parent).and_then(|dir| sync(&dir)) {
+            Ok(()) => {}
+            // The filesystem does not offer directory sync.
+            Err(e) if matches!(e.kind(), InvalidInput | Unsupported) => {}
+            Err(e) => return Err(io(&format!("sync {}", parent.display()), e)),
+        }
+    }
+    Ok(())
 }
 
 // --- backends --------------------------------------------------------------
@@ -1069,30 +1387,31 @@ fn io(ctx: &str, e: std::io::Error) -> Error {
     Error::Other(format!("{ctx}: {e}"))
 }
 
-fn write_file_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Create `path` (mode 0600 on Unix), write `bytes` and sync them.
+fn write_synced_0600(
+    path: &Path,
+    bytes: &[u8],
+    sync: &mut dyn FnMut(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| io("create file", e))?;
-        f.write_all(bytes).map_err(|e| io("write file", e))
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes).map_err(|e| io("write file", e))
-    }
+    let mut f = options.open(path)?;
+    f.write_all(bytes)?;
+    sync(&f)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lattice_core::PeerId;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Force the age backend so tests never touch the OS keychain / dbus.
@@ -1193,6 +1512,7 @@ mod tests {
         let save = |_: &str, _: &str| false;
         let delete = |_: &str| Err(Error::Other("boom".into()));
         f(&Kr {
+            enabled: true,
             load: &load,
             save: &save,
             delete: &delete,
@@ -1231,6 +1551,7 @@ mod tests {
         let save = |_: &str, _: &str| false;
         let delete = |_: &str| Ok(());
         let kr = Kr {
+            enabled: true,
             load: &load,
             save: &save,
             delete: &delete,
@@ -1326,14 +1647,12 @@ mod tests {
                 None => Ok(()),
             }
         };
-        let r = store.forget_root_with(
-            &Kr {
-                load: &load,
-                save: &save,
-                delete: &delete,
-            },
-            keyring_on,
-        );
+        let r = store.forget_root_with(&Kr {
+            enabled: keyring_on,
+            load: &load,
+            save: &save,
+            delete: &delete,
+        });
         let d = deleted.borrow().clone();
         (r, d)
     }
@@ -1343,7 +1662,7 @@ mod tests {
         let (tmp, store) = age_store_with_device("forget-age-kr");
         let (r, deleted) = forget_with(&store, true, None);
         r.unwrap();
-        assert_eq!(deleted, vec!["identity-mnemonic".to_string()]);
+        assert_eq!(deleted, vec![store.account(Slot::Root).unwrap()]);
         assert!(!tmp.join("identity.age").exists());
         assert!(tmp.join("device.age").exists());
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1633,6 +1952,453 @@ mod tests {
         assert_eq!(store.load_seen_peers().unwrap(), vec![pid(4)]);
         assert!(!tmp.join("known_peers").exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // --- keychain and durable writes (in-memory keychain) ------------------
+
+    const C: CryptoSuite = CryptoSuite::Classical;
+    const OLD_ROOT: &str = KEYRING_USER;
+    const OLD_DEVICE: &str = KEYRING_DEVICE_USER;
+    const KEYRING_CONFIG: &str = "backend = \"keyring\"\n";
+
+    /// A map-backed keychain that records what is saved and deleted.
+    #[derive(Default)]
+    struct Fake {
+        entries: RefCell<HashMap<String, String>>,
+        saves: RefCell<Vec<String>>,
+        deletes: RefCell<Vec<String>>,
+        fail_save: Cell<bool>,
+        garble_save: Cell<bool>,
+    }
+
+    impl Fake {
+        fn with<R>(&self, f: impl FnOnce(&Kr) -> R) -> R {
+            let load = |a: &str| Ok(self.get(a).map(Zeroizing::new));
+            let save = |a: &str, v: &str| {
+                self.saves.borrow_mut().push(a.to_string());
+                if self.fail_save.get() {
+                    return false;
+                }
+                let v = if self.garble_save.get() { "x" } else { v };
+                self.put(a, v);
+                true
+            };
+            let delete = |a: &str| {
+                self.deletes.borrow_mut().push(a.to_string());
+                self.entries.borrow_mut().remove(a);
+                Ok(())
+            };
+            f(&Kr {
+                enabled: true,
+                load: &load,
+                save: &save,
+                delete: &delete,
+            })
+        }
+        fn get(&self, account: &str) -> Option<String> {
+            self.entries.borrow().get(account).cloned()
+        }
+        fn put(&self, account: &str, value: &str) {
+            let mut entries = self.entries.borrow_mut();
+            entries.insert(account.to_string(), value.to_string());
+        }
+        fn take(&self, account: &str) -> String {
+            self.entries.borrow_mut().remove(account).unwrap()
+        }
+        fn snapshot(&self) -> HashMap<String, String> {
+            self.entries.borrow().clone()
+        }
+        fn clear_log(&self) {
+            self.saves.borrow_mut().clear();
+            self.deletes.borrow_mut().clear();
+        }
+        fn assert_no_writes(&self) {
+            assert!(self.saves.borrow().is_empty(), "{:?}", self.saves);
+            assert!(self.deletes.borrow().is_empty(), "{:?}", self.deletes);
+        }
+    }
+
+    /// A keyring store with a root and a device under its own accounts.
+    struct Seeded {
+        dir: PathBuf,
+        store: IdentityStore,
+        kr: Fake,
+        root: Keypair,
+        device: PeerId,
+    }
+
+    impl Seeded {
+        fn new(tag: &str, suite: CryptoSuite) -> Self {
+            let dir = tmp_dir(tag);
+            let store = IdentityStore::with_dir(dir.clone());
+            let kr = Fake::default();
+            let (root, device) = kr.with(|k| {
+                let root = store.load_or_create_with(suite, k).unwrap();
+                assert_eq!(root.backend, StorageBackend::Keyring);
+                let device = store
+                    .provision_device_with(&root.keypair, suite, 5000, k)
+                    .unwrap();
+                (root.keypair, device.keypair.peer_id())
+            });
+            kr.clear_log();
+            Self {
+                dir,
+                store,
+                kr,
+                root,
+                device,
+            }
+        }
+
+        /// Both secrets under the names without a store suffix.
+        fn old_names(tag: &str, suite: CryptoSuite) -> Self {
+            let s = Self::new(tag, suite);
+            for (slot, old) in [(Slot::Root, OLD_ROOT), (Slot::Device, OLD_DEVICE)] {
+                let phrase = s.kr.take(&s.account(slot));
+                s.kr.put(old, &phrase);
+            }
+            s
+        }
+
+        fn account(&self, slot: Slot) -> String {
+            self.store.account(slot).unwrap()
+        }
+
+        fn root_id(&self) -> Option<PeerId> {
+            let loaded = self.kr.with(|k| self.store.load_root_with(C, k));
+            loaded.unwrap().map(|r| r.keypair.peer_id())
+        }
+
+        fn device_id(&self) -> Option<PeerId> {
+            let loaded = self.kr.with(|k| self.store.load_device_with(C, k));
+            loaded.unwrap().map(|d| d.keypair.peer_id())
+        }
+    }
+
+    /// Every entry of a flat directory with its contents (`None`: a directory).
+    fn dir_contents(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut out: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| {
+                let bytes = std::fs::read(&p).ok();
+                (p, bytes)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn bad_config_is_an_error_before_any_keychain_write() {
+        let cases = [Some("{{garbage"), Some(""), Some("backend = \"x\"\n"), None];
+        for case in cases {
+            let s = Seeded::new("bad-config", C);
+            let config = s.dir.join("config.toml");
+            std::fs::remove_file(&config).unwrap();
+            match case {
+                Some(text) => std::fs::write(&config, text).unwrap(),
+                None => std::fs::create_dir(&config).unwrap(),
+            }
+            let files = dir_contents(&s.dir);
+            let entries = s.kr.snapshot();
+            let (st, root) = (&s.store, &s.root);
+            let dev = Keypair::generate(C).unwrap();
+            let cert = root.authorize_device(dev.public(), 5000).unwrap();
+            let errors = s.kr.with(|k| {
+                [
+                    st.load_or_create_with(C, k).err(),
+                    st.load_root_with(C, k).err(),
+                    st.has_root_with(k).err(),
+                    st.load_device_with(C, k).err(),
+                    st.import_root_with(C, root.mnemonic(), k).err(),
+                    st.store_device_with(&dev, &cert, root.public(), k).err(),
+                    st.provision_device_with(root, C, 5000, k).err(),
+                    st.forget_root_with(k).err(),
+                ]
+            });
+            for (i, e) in errors.into_iter().enumerate() {
+                let msg = e.unwrap_or_else(|| panic!("{case:?}: call {i} passed"));
+                assert!(msg.to_string().contains("config.toml"), "{msg}");
+            }
+            s.kr.assert_no_writes();
+            assert_eq!(s.kr.snapshot(), entries);
+            assert_eq!(dir_contents(&s.dir), files);
+            let _ = std::fs::remove_dir_all(&s.dir);
+        }
+    }
+
+    #[test]
+    fn write_atomic_syncs_the_temp_file_then_the_directory() {
+        let tmp = tmp_dir("atomic");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("f");
+        std::fs::write(&target, b"old").unwrap();
+        let mut calls = Vec::new();
+        write_atomic_with(&target, b"new", &mut |f: &std::fs::File| {
+            calls.push((f.metadata()?.is_dir(), std::fs::read(&target)?));
+            Ok(())
+        })
+        .unwrap();
+        let mut want = vec![(false, b"old".to_vec())];
+        if cfg!(unix) {
+            want.push((true, b"new".to_vec()));
+        }
+        assert_eq!(calls, want);
+
+        let failed = write_atomic_with(&target, b"newer", &mut |_: &std::fs::File| {
+            Err(std::io::Error::other("sync failed"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!tmp.join("f.tmp").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_sync_errors_are_fatal_unless_unsupported() {
+        use std::io::ErrorKind;
+        let tmp = tmp_dir("dir-sync");
+        std::fs::create_dir_all(&tmp).unwrap();
+        for (kind, ok) in [
+            (ErrorKind::Unsupported, true),
+            (ErrorKind::InvalidInput, true),
+            (ErrorKind::PermissionDenied, false),
+        ] {
+            let r = write_atomic_with(&tmp.join("f"), b"x", &mut |f: &std::fs::File| {
+                if f.metadata()?.is_dir() {
+                    return Err(kind.into());
+                }
+                Ok(())
+            });
+            assert_eq!(r.is_ok(), ok, "{kind:?}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn account_name_is_derived_from_the_canonical_directory() {
+        let (a, b) = (tmp_dir("account-a"), tmp_dir("account-b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let store = IdentityStore::with_dir(a.clone());
+
+        let path = std::fs::canonicalize(&a).unwrap();
+        let mut input = b"lattice-keychain-account-v1".to_vec();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            input.extend_from_slice(path.as_os_str().as_bytes());
+        }
+        #[cfg(not(unix))]
+        input.extend_from_slice(path.to_string_lossy().as_bytes());
+        let hex = blake3::hash(&input).to_hex();
+        let root = store.account(Slot::Root).unwrap();
+        assert_eq!(root, format!("identity-mnemonic-{hex}"));
+        let device = store.account(Slot::Device).unwrap();
+        assert_eq!(device, format!("device-mnemonic-{hex}"));
+        let other = IdentityStore::with_dir(b.clone());
+        assert_ne!(other.account(Slot::Root).unwrap(), root);
+
+        #[cfg(unix)]
+        {
+            let link = tmp_dir("account-link");
+            std::os::unix::fs::symlink(&a, &link).unwrap();
+            let linked = IdentityStore::with_dir(link.clone());
+            assert_eq!(linked.account(Slot::Root).unwrap(), root);
+            let _ = std::fs::remove_file(&link);
+        }
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn old_name_secrets_are_moved_on_load() {
+        for suite in [C, CryptoSuite::Hybrid] {
+            let s = Seeded::old_names("move", suite);
+            let before = s.kr.snapshot();
+            assert!(s.kr.with(|k| s.store.has_root_with(k)).unwrap());
+            s.kr.assert_no_writes();
+            assert_eq!(s.kr.snapshot(), before);
+
+            let dev = s.kr.with(|k| s.store.load_device_with(suite, k));
+            assert_eq!(dev.unwrap().unwrap().keypair.peer_id(), s.device);
+            let root = s.kr.with(|k| s.store.load_root_with(suite, k));
+            assert_eq!(root.unwrap().unwrap().keypair.peer_id(), s.root.peer_id());
+
+            let want = HashMap::from([
+                (s.account(Slot::Root), before[OLD_ROOT].clone()),
+                (s.account(Slot::Device), before[OLD_DEVICE].clone()),
+            ]);
+            assert_eq!(s.kr.snapshot(), want);
+            let _ = std::fs::remove_dir_all(&s.dir);
+        }
+    }
+
+    #[test]
+    fn a_failed_move_keeps_the_old_entry() {
+        for garble in [false, true] {
+            let s = Seeded::old_names("move-fail", C);
+            let before = s.kr.snapshot();
+            s.kr.fail_save.set(!garble);
+            s.kr.garble_save.set(garble);
+            // Twice: the next load must still find the right secret.
+            for _ in 0..2 {
+                assert_eq!(s.device_id(), Some(s.device.clone()));
+                assert_eq!(s.root_id(), Some(s.root.peer_id()));
+                assert_eq!(s.kr.snapshot(), before, "garble: {garble}");
+            }
+            let _ = std::fs::remove_dir_all(&s.dir);
+        }
+    }
+
+    #[test]
+    fn an_old_name_root_of_another_store_is_ignored() {
+        let s = Seeded::old_names("foreign-root", C);
+        s.kr.put(OLD_ROOT, Keypair::generate(C).unwrap().mnemonic());
+        let before = s.kr.snapshot();
+        assert!(!s.kr.with(|k| s.store.has_root_with(k)).unwrap());
+        assert_eq!(s.root_id(), None);
+        let e = s.kr.with(|k| s.store.load_or_create_with(C, k));
+        let msg = e.err().unwrap().to_string();
+        assert!(msg.contains("import-root"), "{msg}");
+        s.kr.assert_no_writes();
+        assert_eq!(s.kr.snapshot(), before);
+        assert!(!s.dir.join("identity.age").exists());
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    #[test]
+    fn an_old_name_device_of_another_store_is_ignored() {
+        let s = Seeded::old_names("foreign-device", C);
+        s.kr.put(OLD_DEVICE, Keypair::generate(C).unwrap().mnemonic());
+        let before = s.kr.snapshot();
+        assert_eq!(s.device_id(), None);
+        s.kr.assert_no_writes();
+        assert_eq!(s.kr.snapshot(), before);
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    #[test]
+    fn a_second_store_gets_its_own_identity() {
+        let first = Seeded::old_names("first", C);
+        let before = first.kr.snapshot();
+        let dir = tmp_dir("second");
+        let second = IdentityStore::with_dir(dir.clone());
+        let made = first.kr.with(|k| second.load_or_create_with(C, k)).unwrap();
+        assert!(made.created);
+        assert_ne!(made.keypair.peer_id(), first.root.peer_id());
+        let account = second.account(Slot::Root).unwrap();
+        assert_eq!(*first.kr.saves.borrow(), vec![account]);
+        assert!(first.kr.deletes.borrow().is_empty());
+        for old in [OLD_ROOT, OLD_DEVICE] {
+            assert_eq!(first.kr.get(old).as_ref(), Some(&before[old]));
+        }
+        let again = first.kr.with(|k| second.load_root_with(C, k)).unwrap();
+        assert_eq!(again.unwrap().keypair.peer_id(), made.keypair.peer_id());
+        assert_eq!(first.root_id(), Some(first.root.peer_id()));
+        let _ = std::fs::remove_dir_all(&first.dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_keyring_store_without_public_files_moves_on_the_second_load() {
+        let dir = tmp_dir("no-root-pub");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), KEYRING_CONFIG).unwrap();
+        let store = IdentityStore::with_dir(dir.clone());
+        let root = Keypair::generate(C).unwrap();
+        let kr = Fake::default();
+        kr.put(OLD_ROOT, root.mnemonic());
+        kr.put(OLD_DEVICE, Keypair::generate(C).unwrap().mnemonic());
+        let account = store.account(Slot::Root).unwrap();
+
+        // The old device name is not read without something to compare with.
+        assert!(kr.with(|k| store.load_device_with(C, k)).unwrap().is_none());
+        let first = kr.with(|k| store.load_root_with(C, k)).unwrap().unwrap();
+        assert_eq!(first.keypair.peer_id(), root.peer_id());
+        assert!(dir.join("root.pub").exists());
+        kr.assert_no_writes();
+
+        let next = kr.with(|k| store.load_root_with(C, k)).unwrap().unwrap();
+        assert_eq!(next.keypair.peer_id(), root.peer_id());
+        assert_eq!(kr.get(&account).as_deref(), Some(root.mnemonic()));
+        assert_eq!(kr.get(OLD_ROOT), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_different_root_entry_is_never_overwritten() {
+        for config in [None, Some(KEYRING_CONFIG)] {
+            let dir = tmp_dir("root-overwrite");
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(text) = config {
+                std::fs::write(dir.join("config.toml"), text).unwrap();
+            }
+            let store = IdentityStore::with_dir(dir.clone());
+            let account = store.account(Slot::Root).unwrap();
+            let held = Keypair::generate(C).unwrap();
+            let new = Keypair::generate(C).unwrap();
+            let kr = Fake::default();
+            kr.put(&account, held.mnemonic());
+            let r = kr.with(|k| store.persist_slot(Slot::Root, new.mnemonic(), k));
+            let msg = r.unwrap_err().to_string();
+            assert!(msg.contains(&account), "{msg}");
+            kr.assert_no_writes();
+            assert_eq!(kr.get(&account).as_deref(), Some(held.mnemonic()));
+            assert!(!dir.join("identity.age").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn only_a_device_matching_the_cert_is_replaced() {
+        for keep_config in [true, false] {
+            let s = Seeded::new("device-overwrite", C);
+            if !keep_config {
+                std::fs::remove_file(s.dir.join("config.toml")).unwrap();
+            }
+            let account = s.account(Slot::Device);
+            let store_new = || {
+                let dev = Keypair::generate(C).unwrap();
+                let cert = s.root.authorize_device(dev.public(), 5000).unwrap();
+                let r =
+                    s.kr.with(|k| s.store.store_device_with(&dev, &cert, s.root.public(), k));
+                (dev, r)
+            };
+
+            let (dev, r) = store_new();
+            r.unwrap();
+            assert_eq!(s.kr.get(&account).as_deref(), Some(dev.mnemonic()));
+
+            let other = Keypair::generate(C).unwrap();
+            s.kr.put(&account, other.mnemonic());
+            s.kr.clear_log();
+            let files = dir_contents(&s.dir);
+            let msg = store_new().1.unwrap_err().to_string();
+            assert!(msg.contains(&account), "{msg}");
+            s.kr.assert_no_writes();
+            assert_eq!(dir_contents(&s.dir), files);
+            assert!(!s.dir.join("device.age").exists());
+            let _ = std::fs::remove_dir_all(&s.dir);
+        }
+    }
+
+    #[test]
+    fn forget_root_deletes_an_old_name_root_only_if_it_belongs() {
+        for belongs in [true, false] {
+            let s = Seeded::new("forget-old", C);
+            let other = Keypair::generate(C).unwrap();
+            let old = if belongs { &s.root } else { &other };
+            s.kr.put(OLD_ROOT, old.mnemonic());
+            s.kr.with(|k| s.store.forget_root_with(k)).unwrap();
+            assert_eq!(s.kr.get(&s.account(Slot::Root)), None);
+            let left = (!belongs).then(|| other.mnemonic().to_string());
+            assert_eq!(s.kr.get(OLD_ROOT), left);
+            assert!(s.kr.get(&s.account(Slot::Device)).is_some());
+            let _ = std::fs::remove_dir_all(&s.dir);
+        }
     }
 
     #[test]

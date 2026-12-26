@@ -58,7 +58,7 @@
 //! ML-KEM ops live in `lattice-identity`; this crate owns X25519, the ratchet,
 //! and the AEAD.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 
 use lattice_core::{Connection, CryptoSuite, Error, Identity, Result, Session, Signature, Verify};
 use lattice_identity::{Keypair, PublicIdentity};
@@ -250,8 +250,9 @@ struct RatchetCore {
 /// Bounded store of skipped message keys, keyed by `(ratchet pubkey, index)`.
 #[derive(Default)]
 struct Skipped {
-    map: HashMap<SkippedId, MessageKey>,
-    order: VecDeque<SkippedId>, // insertion order for FIFO eviction
+    map: HashMap<SkippedId, (u64, MessageKey)>, // value: insertion number, key
+    order: BTreeMap<u64, SkippedId>,            // insertion number -> id, oldest first
+    next: u64,                                  // next insertion number
 }
 
 impl Skipped {
@@ -260,23 +261,27 @@ impl Skipped {
             return;
         }
         while self.map.len() >= MAX_SKIPPED_KEYS {
-            match self.order.pop_front() {
-                Some(old) => {
+            match self.order.pop_first() {
+                Some((_, old)) => {
                     self.map.remove(&old);
                 }
                 None => break,
             }
         }
-        self.order.push_back(key);
-        self.map.insert(key, mk);
+        let n = self.next;
+        self.next += 1;
+        self.order.insert(n, key);
+        self.map.insert(key, (n, mk));
     }
 
     fn get(&self, key: &SkippedId) -> Option<MessageKey> {
-        self.map.get(key).cloned()
+        self.map.get(key).map(|(_, mk)| mk.clone())
     }
 
     fn remove(&mut self, key: &SkippedId) {
-        self.map.remove(key); // stale `order` entry is harmless (no-op on evict)
+        if let Some((n, _)) = self.map.remove(key) {
+            self.order.remove(&n);
+        }
     }
 }
 
@@ -1289,6 +1294,74 @@ mod tests {
         let a2 = a.seal(b"a2").unwrap();
         assert_eq!(b.open(&a2).unwrap(), b"a2");
         assert_eq!(b.open(&a1).unwrap(), b"a1"); // from skipped cache
+    }
+
+    fn sid(n: u64) -> SkippedId {
+        ([0; 32], n)
+    }
+
+    fn insert(s: &mut Skipped, n: u64) {
+        s.insert(sid(n), Zeroizing::new([0; 32]));
+        assert!(s.map.len() <= MAX_SKIPPED_KEYS);
+        assert!(s.order.len() <= 2 * MAX_SKIPPED_KEYS);
+    }
+
+    #[test]
+    fn consumed_skipped_keys_leave_the_order_bounded() {
+        let (alice, bob) = (classical(), classical());
+        let (_, _, mut a, mut b) = handshake(&alice, &bob, B);
+        for _ in 0..5000 {
+            let first = a.seal(b"1").unwrap();
+            let second = a.seal(b"2").unwrap();
+            assert_eq!(b.open(&second).unwrap(), b"2");
+            assert_eq!(b.open(&first).unwrap(), b"1");
+            assert!(b.skipped.order.len() <= 2 * MAX_SKIPPED_KEYS);
+        }
+        assert!(b.skipped.map.is_empty() && b.skipped.order.is_empty());
+    }
+
+    #[test]
+    fn eviction_takes_the_oldest_skipped_keys_still_present() {
+        let cap = MAX_SKIPPED_KEYS as u64;
+        let mut s = Skipped::default();
+        for n in 0..cap {
+            insert(&mut s, n);
+        }
+        for n in 0..5 {
+            s.remove(&sid(n));
+        }
+        // Five fill the gap, five evict keys 5..10.
+        for n in cap..cap + 10 {
+            insert(&mut s, n);
+        }
+        assert_eq!(s.map.len(), MAX_SKIPPED_KEYS);
+        assert_eq!(s.order.len(), MAX_SKIPPED_KEYS);
+        for n in 0..cap + 10 {
+            assert_eq!(s.get(&sid(n)).is_some(), n >= 10, "key {n}");
+        }
+    }
+
+    #[test]
+    fn a_reinserted_skipped_key_counts_as_new() {
+        let cap = MAX_SKIPPED_KEYS as u64;
+        let mut s = Skipped::default();
+        for n in 0..cap {
+            insert(&mut s, n);
+        }
+        s.remove(&sid(0));
+        insert(&mut s, 0);
+        // Inserting a present key does not refresh it.
+        insert(&mut s, 1);
+        insert(&mut s, cap);
+        assert!(s.get(&sid(0)).is_some() && s.get(&sid(1)).is_none());
+        // Evict everything inserted before the second insertion of key 0.
+        for n in cap + 1..2 * cap - 1 {
+            insert(&mut s, n);
+        }
+        assert!(s.get(&sid(0)).is_some());
+        insert(&mut s, 2 * cap - 1);
+        assert!(s.get(&sid(0)).is_none());
+        assert!(s.get(&sid(cap)).is_some());
     }
 
     #[test]

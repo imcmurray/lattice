@@ -99,7 +99,13 @@
 - Resuming a kept session in `lattice-net` requires a mutual HMAC proof bound to
   that session's secret and the channel binding (`lattice-resume-v2`). Anyone
   holding the current session state (for example a compromised device) can still
-  resume.
+  resume. The proof key is fixed for the lifetime of the session, so a copy of
+  earlier session state still passes the resume proof; once the ratchet has
+  moved on (one round trip after the copy) that copy cannot read or write later
+  messages.
+- Keychain entries are per store directory. After the directory is moved or
+  renamed, a keychain-backed store no longer finds its secrets: restore the root
+  with `lattice-net import-root`, and a new device key is made.
 - On first contact, compare the 60-digit **safety number** of the two root
   identities (printed on every connection; `lattice-net whoami` shows the root
   fingerprint) with your peer by voice or in person (trust on first use): the

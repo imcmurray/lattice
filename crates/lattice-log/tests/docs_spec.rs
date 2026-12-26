@@ -275,6 +275,36 @@ fn security_md_documents_flood_limits_and_ticket_edit() {
 }
 
 #[test]
+fn docs_state_what_earlier_session_state_can_do() {
+    let s = collapsed("SECURITY.md");
+    for need in [
+        "earlier session state",
+        "resume proof",
+        "cannot read or write later messages",
+    ] {
+        assert!(s.contains(need), "SECURITY.md missing {need:?}");
+    }
+    let d = collapsed("DESIGN.md");
+    assert!(d.contains("new resume version"));
+    assert!(d.contains("earlier session state"));
+    assert!(!d.contains("curve25519-dalek 5.0.0"));
+}
+
+#[test]
+fn docs_describe_store_rules() {
+    let d = collapsed("DESIGN.md");
+    for need in ["config.toml", "runs weekly", "5.1.0 or later"] {
+        assert!(d.contains(need), "DESIGN.md missing {need:?}");
+    }
+    for name in ["SECURITY.md", "README.md"] {
+        let s = collapsed(name);
+        for need in ["lattice-net import-root", "new device key"] {
+            assert!(s.contains(need), "{name} missing {need:?}");
+        }
+    }
+}
+
+#[test]
 fn security_md_has_new_limitations() {
     let s = read("SECURITY.md").to_lowercase();
     for kw in ["metadata", "identity hiding", "single-hop"] {

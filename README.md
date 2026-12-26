@@ -72,12 +72,16 @@ cargo build -p lattice-chat-example --bin lattice-net   # pulls in the `iroh` fe
 Once both show "secure session established", type a line on either side and it
 appears, decrypted, on the other. Each store has a **persistent root identity**
 (a BIP39 mnemonic stored at rest under `~/.lattice/` — in the **OS keychain**
-when available (service `lattice`, account `identity-mnemonic`), else an
+when available (service `lattice`, account `identity-mnemonic-<hex>`), else an
 **age-encrypted file** (`identity.age`, `0600`; passphrase via `LATTICE_PASSPHRASE`
 or prompt — note an env passphrase is visible in the process environment;
 `LATTICE_STORAGE=age` forces the file backend; `LATTICE_DIR` overrides the dir))
 and a separate **device key** with a root-signed, 30-day certificate
-(`device.age` / account `device-mnemonic`, `device.cert`, `root.pub`).
+(`device.age` / account `device-mnemonic-<hex>`, `device.cert`, `root.pub`).
+Keychain entries are per store directory (`<hex>` is derived from its path):
+after moving or renaming the directory, a keychain-backed store no longer finds
+its secrets, so restore the root with `lattice-net import-root`, and a new device
+key is made.
 Handshakes are signed with the device key, not the root. The root PeerId is
 stable across runs and recoverable from the mnemonic. The ticket is compact
 (small enough for a QR code) and unsigned: it carries A's address plus A's root

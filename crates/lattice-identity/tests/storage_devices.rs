@@ -403,6 +403,332 @@ fn remove_peer_revocation_deletes_and_tolerates_absence() {
     st.remove_peer_revocation(&id).unwrap();
 }
 
+// --- config.toml, durable writes and the plaintext `identity` file ----------
+
+const C: CryptoSuite = CryptoSuite::Classical;
+
+/// Every file and directory under `dir`, with file contents.
+fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                out.insert(p.clone(), None);
+                todo.push(p);
+            } else {
+                out.insert(p.clone(), Some(std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+/// An age store with a root and, if asked, a device. Returns the root phrase.
+fn populated(with_device: bool) -> (IdentityStore, Tmp, String) {
+    let (st, t) = setup();
+    let root = st.load_or_create(C).unwrap();
+    if with_device {
+        st.provision_device(&root.keypair, C, FAR).unwrap();
+    }
+    let phrase = root.keypair.mnemonic().to_string();
+    (st, t, phrase)
+}
+
+fn spaced(phrase: &str) -> String {
+    format!(
+        "  \n{}\t\n\n",
+        phrase.split_whitespace().collect::<Vec<_>>().join("   ")
+    )
+}
+
+fn assert_no_phrase(msg: &str, phrase: &str) {
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    for w in words.windows(3) {
+        assert!(!msg.contains(&w.join(" ")), "message leaks words: {msg}");
+    }
+}
+
+fn err_of<T>(r: lattice_core::Result<T>, what: &str) -> String {
+    match r {
+        Ok(_) => panic!("{what}: expected an error"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[test]
+fn bad_config_fails_every_method_and_changes_nothing() {
+    let cases: [(&str, Option<&[u8]>); 7] = [
+        ("garbage", Some(b"\x00\x01 not toml [[[")),
+        ("empty", Some(b"")),
+        ("comment only", Some(b"# nothing here\n")),
+        ("only unknown keys", Some(b"colour = \"red\"\n")),
+        ("unknown backend", Some(b"backend = \"cloud\"\n")),
+        ("invalid utf-8", Some(b"backend = \"age-file\"\n\xff\xfe\n")),
+        ("directory", None),
+    ];
+    let (st, t, phrase) = populated(true);
+    let root = Keypair::from_mnemonic(C, &phrase).unwrap();
+    let dev = Keypair::generate(C).unwrap();
+    let cert = root.authorize_device(dev.public(), FAR).unwrap();
+    // A plaintext file too: a bad config must not get it deleted or migrated.
+    std::fs::write(t.0.join("identity"), &phrase).unwrap();
+    let config = t.0.join("config.toml");
+
+    for (name, content) in cases {
+        std::fs::remove_file(&config)
+            .or_else(|_| std::fs::remove_dir(&config))
+            .unwrap();
+        match content {
+            Some(c) => std::fs::write(&config, c).unwrap(),
+            None => std::fs::create_dir(&config).unwrap(),
+        }
+        let before = snapshot(&t.0);
+        let errors = [
+            ("load_or_create", err_of(st.load_or_create(C), name)),
+            ("load_root", err_of(st.load_root(C), name)),
+            ("has_root", err_of(st.has_root(), name)),
+            ("load_device", err_of(st.load_device(C), name)),
+            ("import_root", err_of(st.import_root(C, &phrase), name)),
+            (
+                "store_device",
+                err_of(st.store_device(&dev, &cert, root.public()), name),
+            ),
+            (
+                "provision_device",
+                err_of(st.provision_device(&root, C, FAR), name),
+            ),
+            ("forget_root", err_of(st.forget_root(), name)),
+        ];
+        for (method, msg) in errors {
+            assert!(
+                msg.contains(config.to_str().unwrap()),
+                "{name}/{method}: {msg}"
+            );
+            assert!(msg.contains("backend"), "{name}/{method}: {msg}");
+            assert_no_phrase(&msg, &phrase);
+        }
+        assert_eq!(snapshot(&t.0), before, "{name}");
+    }
+}
+
+#[test]
+fn unknown_extra_config_keys_are_ignored() {
+    let (st, t, _) = populated(false);
+    std::fs::write(
+        t.0.join("config.toml"),
+        "backend = \"age-file\"\nfuture = 1\n",
+    )
+    .unwrap();
+    assert!(!st.load_or_create(C).unwrap().created);
+}
+
+#[test]
+fn first_run_records_backend_privately_and_leaves_no_temp_files() {
+    let (st, t) = setup();
+    assert!(st.load_or_create(C).unwrap().created);
+    let config = std::fs::read_to_string(t.0.join("config.toml")).unwrap();
+    assert!(config.contains("age-file"), "{config}");
+    for p in snapshot(&t.0).keys() {
+        assert!(p.extension().is_none_or(|x| x != "tmp"), "{p:?}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in ["config.toml", "identity.age", "root.pub"] {
+            let mode = std::fs::metadata(t.0.join(f)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{f}");
+        }
+    }
+}
+
+#[test]
+fn failed_secret_write_keeps_the_plaintext_file() {
+    let (st, t) = setup();
+    std::fs::create_dir_all(&t.0).unwrap();
+    let k = classical();
+    std::fs::write(t.0.join("identity"), k.mnemonic()).unwrap();
+    // The temp file cannot be created, so the encrypted secret cannot be written.
+    std::fs::create_dir(t.0.join("identity.age.tmp")).unwrap();
+    assert!(st.load_or_create(C).is_err());
+    assert_eq!(
+        std::fs::read_to_string(t.0.join("identity")).unwrap(),
+        k.mnemonic()
+    );
+    assert!(!t.0.join("identity.age").exists());
+    assert!(!t.0.join("config.toml").exists());
+}
+
+#[test]
+fn matching_plaintext_file_is_removed_by_each_load() {
+    for with_device in [false, true] {
+        let (st, t, phrase) = populated(with_device);
+        let file = t.0.join("identity");
+        let root_id = Keypair::from_mnemonic(C, &phrase).unwrap().peer_id_of();
+        let dev_id = st
+            .load_device(C)
+            .unwrap()
+            .map(|d| d.keypair.public().peer_id());
+        assert_eq!(dev_id.is_some(), with_device);
+        for content in [phrase.clone(), spaced(&phrase)] {
+            std::fs::write(&file, &content).unwrap();
+            let l = st.load_root(C).unwrap().unwrap();
+            assert_eq!(l.keypair.public().peer_id(), root_id);
+            assert!(!l.migrated && !l.created);
+            assert!(!file.exists(), "load_root");
+
+            std::fs::write(&file, &content).unwrap();
+            let l = st.load_or_create(C).unwrap();
+            assert_eq!(l.keypair.public().peer_id(), root_id);
+            assert!(!l.migrated && !l.created);
+            assert!(!file.exists(), "load_or_create");
+
+            std::fs::write(&file, &content).unwrap();
+            let d = st.load_device(C).unwrap();
+            assert_eq!(d.map(|d| d.keypair.public().peer_id()), dev_id);
+            assert!(!file.exists(), "load_device {with_device}");
+        }
+    }
+}
+
+trait PeerIdOf {
+    fn peer_id_of(&self) -> PeerId;
+}
+impl PeerIdOf for Keypair {
+    fn peer_id_of(&self) -> PeerId {
+        self.public().peer_id()
+    }
+}
+
+#[test]
+fn differing_plaintext_file_fails_each_load_and_changes_nothing() {
+    for with_device in [false, true] {
+        let (st, t, phrase) = populated(with_device);
+        let file = t.0.join("identity");
+        let other = classical().mnemonic().to_string();
+        let contents: [&[u8]; 4] = [
+            other.as_bytes(),
+            b"definitely not any recovery phrase at all",
+            b"",
+            b"\xff\xfe\x00",
+        ];
+        for content in contents {
+            std::fs::write(&file, content).unwrap();
+            let before = snapshot(&t.0);
+            for msg in [
+                err_of(st.load_root(C), "load_root"),
+                err_of(st.load_or_create(C), "load_or_create"),
+                err_of(st.load_device(C), "load_device"),
+                err_of(st.import_root(C, &phrase), "import_root"),
+            ] {
+                assert!(msg.contains(file.to_str().unwrap()), "{msg}");
+                assert_no_phrase(&msg, &phrase);
+                assert_no_phrase(&msg, &other);
+                assert_no_phrase(&msg, "definitely not any recovery phrase at all");
+            }
+            assert_eq!(snapshot(&t.0), before);
+        }
+        // A path that cannot be read as a file does not match either.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let before = snapshot(&t.0);
+        assert!(st.load_root(C).is_err());
+        assert!(st.load_device(C).is_err());
+        assert_eq!(snapshot(&t.0), before);
+    }
+}
+
+#[test]
+fn plaintext_file_is_kept_when_the_stored_root_cannot_be_read() {
+    let (st, t, phrase) = populated(true);
+    std::fs::write(t.0.join("identity"), &phrase).unwrap();
+    std::fs::write(t.0.join("identity.age"), b"damaged").unwrap();
+    let before = snapshot(&t.0);
+    assert!(st.load_root(C).is_err());
+    assert!(st.load_or_create(C).is_err());
+    assert!(st.load_device(C).is_err());
+    assert_eq!(snapshot(&t.0), before);
+    // Without the plaintext file, load_device does not read the root secret.
+    std::fs::remove_file(t.0.join("identity")).unwrap();
+    assert!(st.load_device(C).unwrap().is_some());
+}
+
+#[test]
+fn plaintext_file_with_a_forgotten_root() {
+    let (st, t, phrase) = populated(true);
+    st.forget_root().unwrap();
+    let file = t.0.join("identity");
+    std::fs::write(&file, &phrase).unwrap();
+    let before = snapshot(&t.0);
+    for msg in [
+        err_of(st.load_root(C), "load_root"),
+        err_of(st.load_or_create(C), "load_or_create"),
+        err_of(st.load_device(C), "load_device"),
+    ] {
+        assert!(msg.contains("import-root"), "{msg}");
+        assert!(msg.contains(file.to_str().unwrap()), "{msg}");
+        assert_no_phrase(&msg, &phrase);
+    }
+    assert_eq!(snapshot(&t.0), before);
+
+    // A file that does not hold the imported phrase: nothing is written.
+    std::fs::write(&file, classical().mnemonic()).unwrap();
+    let before = snapshot(&t.0);
+    let msg = err_of(st.import_root(C, &phrase), "import_root");
+    assert!(msg.contains(file.to_str().unwrap()), "{msg}");
+    assert_no_phrase(&msg, &phrase);
+    assert_eq!(snapshot(&t.0), before);
+
+    std::fs::write(&file, spaced(&phrase)).unwrap();
+    st.import_root(C, &phrase).unwrap();
+    assert!(!file.exists());
+    assert!(st.load_root(C).unwrap().is_some());
+    assert!(st.load_device(C).unwrap().is_some());
+}
+
+#[test]
+fn recorded_backend_without_any_secret_rejects_a_plaintext_file() {
+    let (st, t) = setup();
+    std::fs::create_dir_all(&t.0).unwrap();
+    std::fs::write(t.0.join("config.toml"), "backend = \"age-file\"\n").unwrap();
+    std::fs::write(t.0.join("identity"), classical().mnemonic()).unwrap();
+    let before = snapshot(&t.0);
+    for msg in [
+        err_of(st.load_root(C), "load_root"),
+        err_of(st.load_or_create(C), "load_or_create"),
+        err_of(st.load_device(C), "load_device"),
+    ] {
+        assert!(msg.contains("import-root"), "{msg}");
+    }
+    assert_eq!(snapshot(&t.0), before);
+}
+
+#[test]
+fn plaintext_only_store_is_left_for_the_root_load_to_migrate() {
+    let (st, t) = setup();
+    std::fs::create_dir_all(&t.0).unwrap();
+    let k = classical();
+    let file = t.0.join("identity");
+    std::fs::write(&file, k.mnemonic()).unwrap();
+    assert!(st.load_device(C).unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), k.mnemonic());
+    let l = st.load_or_create(C).unwrap();
+    assert!(l.migrated && !l.created);
+    assert_eq!(l.keypair.public().peer_id(), k.public().peer_id());
+    assert!(!file.exists());
+}
+
+#[test]
+fn forget_root_and_has_root_treat_the_plaintext_file_as_before() {
+    let (st, t, phrase) = populated(true);
+    std::fs::write(t.0.join("identity"), &phrase).unwrap();
+    assert!(st.has_root().unwrap());
+    st.forget_root().unwrap();
+    assert!(!t.0.join("identity").exists());
+    assert!(!st.has_root().unwrap());
+}
+
 #[test]
 fn peer_revocation_cap() {
     let (st, _t) = setup();
