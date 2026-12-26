@@ -1,9 +1,11 @@
 # cargo-deny — supply-chain gates (DESIGN.md §6.8). Run: `cargo deny check`.
 [advisories]
 yanked = "deny"
-# Documented exceptions: unmaintained (NOT vulnerable) transitive crates with no
-# upgrade path available. Real vulnerabilities — and any newly-flagged crate —
-# still fail CI. Revisit and remove these as upstreams drop the dependencies.
+# Documented exceptions: transitive crates with no upgrade path available, either
+# unmaintained (NOT vulnerable) or with an advisory that does not apply to how
+# Lattice is built (each says why). Any other vulnerability, and any
+# newly-flagged crate, still fails CI. Revisit and remove these as upstreams drop
+# the dependencies.
 ignore = [
     "RUSTSEC-2023-0089",  # atomic-polyfill unmaintained (transitive)
     "RUSTSEC-2026-0173",  # proc-macro-error2 unmaintained (transitive)
@@ -12,6 +14,7 @@ ignore = [
     "RUSTSEC-2026-0370",  # zvariant unmaintained (transitive; keyring -> secret-service -> zbus, Linux)
     "RUSTSEC-2026-0371",  # zbus_names unmaintained (transitive; keyring -> secret-service -> zbus, Linux)
     "RUSTSEC-2026-0372",  # zvariant_derive unmaintained (transitive; keyring -> secret-service -> zbus, Linux)
+    "RUSTSEC-2026-0620",  # curve25519-dalek 4.x only (ed25519-dalek/x25519-dalek 2.x): AVX-512 backend is nightly-only, Lattice builds on stable; a test keeps 5.x at 5.1.0+
 ]
 
 [bans]

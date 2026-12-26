@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Weekly supply-chain check (Mondays): new advisories appear without a commit.
+  schedule:
+    - cron: "23 5 * * 1"
 
 # Least privilege: CI only needs to read the repo.
 permissions:
@@ -16,6 +19,7 @@ env:
 jobs:
   check:
     name: fmt · clippy · test
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -47,6 +51,7 @@ jobs:
   # clients build for. Mirrors the clients' `lattice` + iroh feature.
   cross-build:
     name: build (${{ matrix.os }})
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:

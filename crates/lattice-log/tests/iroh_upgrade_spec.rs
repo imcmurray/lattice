@@ -2,6 +2,9 @@
 //! with the 1.5.0 security fixes, and no release-candidate dalek crate may be
 //! in the lockfile. These check properties, not exact versions, so a later
 //! compatible bump (iroh 1.6, dalek 3.0.x) keeps passing.
+//!
+//! Also: floors for the refreshed lockfile entries, the documented `deny.toml`
+//! ignore, and the weekly supply-chain schedule in CI.
 
 use std::fs;
 use std::path::PathBuf;
@@ -68,6 +71,122 @@ fn lock_resolves_iroh_at_least_1_5() {
         major == 1 && minor >= 5,
         "iroh must resolve to >= 1.5.0, got {}",
         irohs[0].1
+    );
+}
+
+fn versions(name: &str) -> Vec<String> {
+    lock_packages()
+        .into_iter()
+        .filter(|(n, _)| n == name)
+        .map(|(_, v)| v)
+        .collect()
+}
+
+#[test]
+fn lock_has_one_curve25519_dalek_5_at_5_1_or_later() {
+    let v5: Vec<_> = versions("curve25519-dalek")
+        .into_iter()
+        .filter(|v| v.starts_with("5."))
+        .collect();
+    assert_eq!(v5.len(), 1, "expected one curve25519-dalek 5.x: {v5:?}");
+    assert!(
+        major_minor(&v5[0]).1 >= 1,
+        "curve25519-dalek 5.x must be 5.1.0 or later, got {}",
+        v5[0]
+    );
+}
+
+#[test]
+fn lock_has_no_yanked_serde_or_pin_project_lite() {
+    let mut bad = Vec::new();
+    for (name, yanked) in [
+        ("serde", "1.0.229"),
+        ("serde_core", "1.0.229"),
+        ("serde_derive", "1.0.229"),
+        ("pin-project-lite", "0.2.18"),
+    ] {
+        let found = versions(name);
+        assert!(!found.is_empty(), "{name} missing from Cargo.lock");
+        if found.iter().any(|v| v == yanked) {
+            bad.push(format!("{name} {yanked}"));
+        }
+    }
+    assert!(bad.is_empty(), "yanked versions still locked: {bad:?}");
+}
+
+#[test]
+fn deny_toml_documents_the_curve25519_ignore() {
+    let d = read("deny.toml");
+    let line = d
+        .lines()
+        .find(|l| l.trim_start().starts_with("\"RUSTSEC-2026-0620\""))
+        .expect("deny.toml must ignore RUSTSEC-2026-0620");
+    let comment = line.split_once('#').expect("the ignore needs a comment").1;
+    for need in ["curve25519-dalek", "4.x", "nightly", "stable", "5.1.0"] {
+        assert!(
+            comment.contains(need),
+            "comment missing {need:?}: {comment}"
+        );
+    }
+    assert!(
+        !d.contains("unmaintained crates with no"),
+        "the comment above the list still says every entry is unmaintained"
+    );
+}
+
+/// The lines of one job in ci.yml (two-space indented key under `jobs:`).
+fn job(ci: &str, name: &str) -> String {
+    let header = format!("  {name}:");
+    let mut lines = ci.lines().skip_while(|l| *l != header);
+    assert!(lines.next().is_some(), "no job {name}");
+    lines
+        .take_while(|l| l.is_empty() || l.starts_with("    ") || l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn ci_runs_only_supply_chain_weekly() {
+    let ci = read(".github/workflows/ci.yml");
+    assert!(
+        ci.lines().any(|l| l == "  schedule:"),
+        "no schedule trigger"
+    );
+    let crons: Vec<&str> = ci
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("- cron:"))
+        .collect();
+    assert_eq!(crons.len(), 1, "expected one cron line: {crons:?}");
+    let fields: Vec<&str> = crons[0]
+        .trim()
+        .trim_matches(['"', '\''])
+        .split_whitespace()
+        .collect();
+    assert_eq!(fields.len(), 5, "{fields:?}");
+    let minute: u8 = fields[0].parse().expect("a single minute");
+    assert!(
+        (1..60).contains(&minute),
+        "minute must be off the full hour"
+    );
+    assert!(fields[1].parse::<u8>().expect("a single hour") < 24);
+    assert_eq!((fields[2], fields[3]), ("*", "*"), "weekly: {fields:?}");
+    assert!(
+        fields[4].parse::<u8>().is_ok_and(|d| d <= 7),
+        "weekday must be a single day: {fields:?}"
+    );
+
+    let skip = "if: github.event_name != 'schedule'";
+    for name in ["check", "cross-build"] {
+        assert!(
+            job(&ci, name).lines().any(|l| l.trim() == skip),
+            "{name} must be skipped on schedule events"
+        );
+    }
+    let supply = job(&ci, "supply-chain");
+    assert!(supply.contains("cargo deny check"));
+    assert!(
+        !supply.lines().any(|l| l.starts_with("    if:")),
+        "supply-chain must run on schedule events"
     );
 }
 
