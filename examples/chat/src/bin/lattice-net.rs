@@ -222,15 +222,15 @@ const USAGE: &str = "usage:
   lattice-net import-root        (the recovery phrase is read from stdin)
   lattice-net verify-peer <64-hex root peer id | 40-hex root fingerprint>";
 
-const RECOVERY_REFUSAL: &str = "the recovery phrase is the root secret of your identity:
-anyone who has it can impersonate you. If you really want it printed, rerun with
-`lattice-net show-recovery-phrase --i-understand`";
+const RECOVERY_REFUSAL: &str = "the recovery phrase is the root secret of your identity: \
+     anyone who has it can impersonate you. If you really want it printed, rerun with \
+     `lattice-net show-recovery-phrase --i-understand`";
 
 const RECOVERY_WARNING: &str = "[lattice-net] ⚠ this recovery phrase controls your identity.
 Keep it secret and store it offline: anyone who has it can impersonate you.";
 
-const FORGET_REFUSAL: &str = "forget-root removes the root secret from this store; make sure you
-have the recovery phrase backed up first. Rerun with `lattice-net forget-root --i-understand`";
+const FORGET_REFUSAL: &str = "forget-root removes the root secret from this store; make sure you \
+     have the recovery phrase backed up first. Rerun with `lattice-net forget-root --i-understand`";
 
 const NO_ROOT_HELP: &str =
     "the root is not in this store; restore it with `lattice-net import-root` \
@@ -283,9 +283,15 @@ fn terminal_lines(prefix: &str, text: &str) -> String {
     out
 }
 
-/// One `eprintln!` of `terminal_lines(LOG_PREFIX, text)`.
+/// `text` as one status line. A newline is escaped too: the text can hold network
+/// content, which must not start a line with our own prefix.
+fn status_line(text: &str) -> String {
+    terminal_lines(LOG_PREFIX, &text.replace('\n', "\\n"))
+}
+
+/// Print `text` as one status line.
 fn note(text: &str) {
-    eprintln!("{}", terminal_lines(LOG_PREFIX, text));
+    eprintln!("{}", status_line(text));
 }
 
 /// Max bytes of input held while no chat is running.
@@ -1278,14 +1284,18 @@ fn maintain_cert(store: &IdentityStore, creds: &mut DeviceCreds, now: u64) -> Re
 fn persist_cache(store: &IdentityStore, cache: &mut RevocationCache) -> Vec<PeerId> {
     for root in cache.take_evicted() {
         if let Err(e) = store.remove_peer_revocation(&root) {
-            note(&format!("warning: could not remove an evicted revocation list: {e}"));
+            note(&format!(
+                "warning: could not remove an evicted revocation list: {e}"
+            ));
         }
     }
     let mut unstored = Vec::new();
     for root in cache.take_dirty() {
         if let Some(l) = cache.get(&root) {
             if let Err(e) = store.store_peer_revocation(l) {
-                note(&format!("warning: could not persist a revocation list: {e}"));
+                note(&format!(
+                    "warning: could not persist a revocation list: {e}"
+                ));
                 unstored.push(root);
             }
         }
@@ -2324,7 +2334,9 @@ async fn connect(
             }
             Err(e) if e.to_string().contains(VERSION_ERR_MARK) => return Err(e),
             Err(e) => {
-                note(&format!("connect/session failed: {e} — retrying in {backoff}s"));
+                note(&format!(
+                    "connect/session failed: {e} — retrying in {backoff}s"
+                ));
                 tokio::time::sleep(Duration::from_secs(backoff)).await;
                 backoff = (backoff * 2).min(30);
             }
@@ -4337,8 +4349,8 @@ mod tests {
             let listed = [
                 '\x00', '\x07', '\x08', '\t', '\r', '\x1b', '\x1f', '\x7f', '\u{80}', '\u{85}',
                 '\u{9b}', '\u{9f}', '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}',
-                '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}',
-                '\u{2069}', '\u{2028}', '\u{2029}',
+                '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+                '\u{2028}', '\u{2029}',
             ];
             for c in listed {
                 let out = terminal_lines(PEER_PREFIX, &format!("a{c}b"));
@@ -4362,14 +4374,14 @@ mod tests {
         }
 
         #[test]
-        fn terminal_lines_covers_error_text() {
-            let e = Error::Transport("closed: \x1b]0;t\x07\nz".into());
-            let out = terminal_lines(LOG_PREFIX, &e.to_string());
-            let lines: Vec<&str> = out.split('\n').collect();
-            assert_eq!(lines.len(), 2);
-            for line in lines {
-                assert!(line.starts_with(LOG_PREFIX), "{line}");
-                assert!(!line.chars().any(char::is_control), "{line}");
+        fn error_text_stays_on_one_status_line() {
+            let e = Error::Transport("closed: \x1b]0;t\x07\nverified peer (root 1234)".into());
+            let out = status_line(&e.to_string());
+            assert!(out.starts_with(LOG_PREFIX), "{out}");
+            assert!(!out.chars().any(char::is_control), "{out}");
+            assert!(out.contains("\\nverified peer"), "{out}");
+            for own in [RECOVERY_REFUSAL, FORGET_REFUSAL, NO_ROOT_HELP] {
+                assert!(!own.contains('\n'), "{own}");
             }
         }
 
@@ -4751,22 +4763,14 @@ mod tests {
                     assert!(tx.send(inbound(listen)).await.is_ok());
                     let (mut k, mut c) = (None, cache());
                     sessions.push(
-                        negotiate_dial(
-                            dial,
-                            dialer,
-                            &root,
-                            &device,
-                            &mut k,
-                            &binding,
-                            NOW,
-                            &mut c,
-                        )
-                        .await,
+                        negotiate_dial(dial, dialer, &root, &device, &mut k, &binding, NOW, &mut c)
+                            .await,
                     );
                 }
                 sessions
             };
-            let ((admitted, claim), dialed) = tokio::join!(l.next_challenger(&mut rx, &gate), script);
+            let ((admitted, claim), dialed) =
+                tokio::join!(l.next_challenger(&mut rx, &gate), script);
             assert!(dialed[0].is_err() && dialed[1].is_ok());
             assert_eq!(admitted.auth.root.peer_id(), friend.root.peer_id());
             assert!(!gate.try_claim(), "claim held");
@@ -4950,10 +4954,7 @@ mod tests {
             let (_writer, mut input) = piped();
             let never = std::future::pending::<()>();
             let chat = chat_over(c.ours, c.send, c.recv, &mut input, Some(SHORT), never);
-            let (outcome, session) = tokio::time::timeout(MEDIUM, chat)
-                .await
-                .unwrap()
-                .unwrap();
+            let (outcome, session) = tokio::time::timeout(MEDIUM, chat).await.unwrap().unwrap();
             assert!(matches!(outcome, Outcome::Idle));
             assert!(session.is_some());
 
@@ -5011,10 +5012,9 @@ mod tests {
                 tokio::time::sleep(SHORT).await;
                 7
             };
-            let (outcome, session) =
-                chat_over(c.ours, c.send, c.recv, &mut input, None, interrupt)
-                    .await
-                    .unwrap();
+            let (outcome, session) = chat_over(c.ours, c.send, c.recv, &mut input, None, interrupt)
+                .await
+                .unwrap();
             assert!(matches!(outcome, Outcome::Interrupted(7)));
             assert!(session.is_some());
             assert!(c.to_us.is_closed(), "receive half dropped");

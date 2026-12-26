@@ -52,7 +52,8 @@
   banned for 5 minutes.
 - Text from the peer or the network is printed by `lattice-net` as escaped
   output: control and bidi characters are shown as escapes, and every line
-  carries a `peer> ` or `[lattice-net] ` prefix.
+  carries a `peer> ` or `[lattice-net] ` prefix. Status text that includes
+  network text stays on one line.
 - Text typed into the `lattice-net` listener between chats is held (up to 1 MiB)
   and sent to the next peer only if it has the same root as the last one, or if
   there was none in this run; otherwise it is discarded. A line still being

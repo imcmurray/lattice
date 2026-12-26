@@ -67,17 +67,21 @@ fn assert_no_phrase(o: &Output, phrase: &str) {
     assert!(!all.contains(phrase), "phrase was printed");
     let words: Vec<&str> = phrase.split_whitespace().collect();
     for w in words.windows(3) {
-        assert!(!all.contains(&w.join(" ")), "part of the phrase was printed");
+        assert!(
+            !all.contains(&w.join(" ")),
+            "part of the phrase was printed"
+        );
     }
 }
 
 #[test]
-fn multi_line_refusal_is_prefixed_on_every_line() {
+fn refusal_is_one_prefixed_line() {
     let d = Dir::new();
     let o = d.run(&["show-recovery-phrase"], "");
     assert_eq!(o.status.code(), Some(1));
     let err = text(&o.stderr);
-    assert!(err.lines().filter(|l| !l.is_empty()).count() >= 2, "{err}");
+    assert_eq!(err.lines().filter(|l| !l.is_empty()).count(), 1, "{err}");
+    assert!(err.contains("--i-understand"), "{err}");
     assert_all_prefixed(&err);
 }
 
