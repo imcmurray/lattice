@@ -169,7 +169,7 @@ The `binding` is supplied by the caller. `lattice-net` uses `lattice-net-cb-v1` 
 
 **Parsing and limits.** Public identities and signatures are parsed canonically and strictly (trailing bytes, wrong lengths, invalid keys, small-order Ed25519 keys, and low-order or non-canonical X25519 keys are rejected). Frames and handshake data are capped at 64 KiB: `MAX_FRAME_LEN` in the iroh framing, and `MAX_HANDSHAKE_LEN` per handshake message and per field. The identity store fails closed: a keyring error other than "no entry" is fatal, and nothing is generated or written. Only a missing `config.toml` means that no backend is recorded; an unreadable or invalid one is an error. Writes are synced (the temp file before the rename, then on Unix the directory).
 
-Crate status: `lattice-identity` uses `ed25519-dalek` 2, `x25519-dalek` 2, `ml-dsa` 0.1 (FIPS 204), `ml-kem` 0.3 (FIPS 203), `bip39` 2, `hkdf`/`sha2`, `blake3` and `zeroize`. `lattice-session` uses `x25519-dalek` 2, `chacha20poly1305` 0.10, `hkdf`, `hmac`, `sha2` and `zeroize`. RustCrypto-family crates throughout, for audit-surface consistency.
+Crate status: `lattice-identity` uses `ed25519-dalek` 2, `x25519-dalek` 2, `ml-dsa` 0.1 (FIPS 204), `ml-kem` 0.3 (FIPS 203), `bip39` 2, `hkdf`/`sha2`, `blake3` and `zeroize`. `lattice-session` uses `x25519-dalek` 2, `chacha20poly1305` 0.11, `hkdf`, `hmac`, `sha2` and `zeroize`. RustCrypto-family crates throughout, for audit-surface consistency.
 
 Note on duplicate versions: iroh 1.5.0 uses the stable `ed25519-dalek 3.0.0` (and the `curve25519-dalek` 5.x line, 5.1.0 or later) for its transport keys. Lattice identities deliberately stay on `ed25519-dalek` 2.x. So two major versions of ed25519-dalek appear in `Cargo.lock`, but neither is a release candidate.
 
