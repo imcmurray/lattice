@@ -358,6 +358,18 @@ impl IrohTransport {
         TicketAddr::from_addr(self.ep.addr())
     }
 
+    /// Tell iroh that the device's network may have changed, so it re-checks
+    /// its network state.
+    ///
+    /// Call this when the operating system tells the app about a change, such
+    /// as Wi-Fi to mobile data or a new address. iroh detects changes itself on
+    /// many systems, but on some, notably Android, native code cannot see them
+    /// and the app must report them. A call is harmless if nothing changed or
+    /// iroh already noticed.
+    pub async fn network_change(&self) {
+        self.ep.network_change().await;
+    }
+
     /// Dial the address decoded from a ticket. Returns the [`ParsedTicket`] and
     /// the connection.
     ///
@@ -829,5 +841,60 @@ mod tests {
     fn iroh_transport_addr_is_endpoint_id() {
         fn assert_addr<T: Transport<Addr = IrohEndpointId>>() {}
         assert_addr::<IrohTransport>();
+    }
+
+    /// A transport with no relays and no address lookup.
+    async fn local_transport() -> IrohTransport {
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        IrohTransport { ep }
+    }
+
+    #[tokio::test]
+    async fn network_change_keeps_transport_usable() {
+        let sequence = async {
+            let dialer = local_transport().await;
+            let listener = local_transport().await;
+            dialer.network_change().await;
+
+            let port = listener
+                .ep
+                .bound_sockets()
+                .iter()
+                .find(|a| a.is_ipv4())
+                .unwrap()
+                .port();
+            let addr = TicketAddr::from_parts(
+                &listener.endpoint_id_bytes(),
+                &[],
+                &[std::net::SocketAddr::from(([127, 0, 0, 1], port))],
+            )
+            .unwrap();
+            let ticket = encode_ticket(&addr, &[1; 32], &[2; 32]).unwrap();
+
+            // Each side returns its connection, so neither is dropped before
+            // both have finished.
+            let dial = async {
+                let (_, mut conn) = dialer.connect_ticket(&ticket).await.unwrap();
+                conn.send(b"ping").await.unwrap();
+                assert_eq!(conn.recv().await.unwrap(), b"pong");
+                conn
+            };
+            let accept = async {
+                let mut conn = listener.accept_conn().await.unwrap();
+                assert_eq!(conn.remote_endpoint_id(), dialer.endpoint_id_bytes());
+                assert_eq!(conn.recv().await.unwrap(), b"ping");
+                conn.send(b"pong").await.unwrap();
+                conn
+            };
+            let _conns = tokio::join!(dial, accept);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), sequence)
+            .await
+            .expect("test timed out");
     }
 }
