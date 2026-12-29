@@ -805,7 +805,7 @@ fn dh(secret: &XStaticSecret, their_public: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 
 fn gen_ratchet_key() -> Result<(XStaticSecret, [u8; 32])> {
     let mut b = [0u8; 32];
-    getrandom::getrandom(&mut b).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
+    getrandom::fill(&mut b).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
     let s = XStaticSecret::from(b);
     b.zeroize();
     let p = XPublicKey::from(&s).to_bytes();
@@ -815,7 +815,7 @@ fn gen_ratchet_key() -> Result<(XStaticSecret, [u8; 32])> {
 /// 32 fresh random bytes for a resume nonce.
 pub fn resume_nonce() -> Result<[u8; 32]> {
     let mut n = [0u8; 32];
-    getrandom::getrandom(&mut n).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
+    getrandom::fill(&mut n).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
     Ok(n)
 }
 
@@ -869,7 +869,7 @@ fn aead_seal(mk: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     ChaCha20Poly1305::new_from_slice(mk)
         .expect("32-byte key")
         .encrypt(
-            Nonce::from_slice(&[0u8; 12]),
+            &Nonce::from([0u8; 12]),
             Payload {
                 msg: plaintext,
                 aad,
@@ -882,7 +882,7 @@ fn aead_open(mk: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
     ChaCha20Poly1305::new_from_slice(mk)
         .expect("32-byte key")
         .decrypt(
-            Nonce::from_slice(&[0u8; 12]),
+            &Nonce::from([0u8; 12]),
             Payload {
                 msg: ciphertext,
                 aad,
@@ -1046,6 +1046,53 @@ mod tests {
     }
 
     const B: &[u8] = b"test-binding";
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        assert!(s.len().is_multiple_of(2), "odd-length hex");
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex digit"))
+            .collect()
+    }
+
+    /// Known-answer test: frames sealed by chacha20poly1305 0.10 must still
+    /// open, and new frames must be byte-identical.
+    #[test]
+    fn aead_known_answer_from_chacha20poly1305_0_10() {
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let aad: &[u8] = b"lattice/fixture/aad";
+        let msg: &[u8] = b"lattice fixture: old messages must still open";
+        let ciphertext = hex_decode(
+            "74d93645c485c3f175082415da312b1dd8de9f91c1c03e2f9f999b7759151829017c281ea5875031bdee28410a029c0a659c01966d33956f3457b799dc",
+        );
+        assert_eq!(msg.len(), 45);
+        assert_eq!(ciphertext.len(), 61);
+
+        assert_eq!(aead_seal(&key, aad, msg).unwrap(), ciphertext);
+        assert_eq!(aead_open(&key, aad, &ciphertext).unwrap(), msg);
+
+        for i in 0..ciphertext.len() {
+            let mut bad = ciphertext.clone();
+            bad[i] ^= 0x01;
+            let r = aead_open(&key, aad, &bad);
+            assert!(
+                matches!(r, Err(Error::Verify(ref s)) if s == "AEAD open failed (tampered or wrong key)"),
+                "ciphertext flip at {i} was not rejected"
+            );
+        }
+        for i in 0..aad.len() {
+            let mut bad = aad.to_vec();
+            bad[i] ^= 0x01;
+            let r = aead_open(&key, &bad, &ciphertext);
+            assert!(
+                matches!(r, Err(Error::Verify(ref s)) if s == "AEAD open failed (tampered or wrong key)"),
+                "aad flip at {i} was not rejected"
+            );
+        }
+    }
 
     /// Run the full three-step handshake, returning both messages and sessions.
     fn handshake(
@@ -1220,6 +1267,15 @@ mod tests {
     fn resume_nonce_is_random() {
         let (x, y) = (resume_nonce().unwrap(), resume_nonce().unwrap());
         assert_ne!(x, y);
+    }
+
+    #[test]
+    fn resume_nonce_twice_differs_and_nonzero() {
+        let x = resume_nonce().unwrap();
+        let y = resume_nonce().unwrap();
+        assert_ne!(x, y);
+        assert_ne!(x, [0u8; 32]);
+        assert_ne!(y, [0u8; 32]);
     }
 
     #[test]

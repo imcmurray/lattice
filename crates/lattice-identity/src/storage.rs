@@ -997,9 +997,7 @@ impl IdentityStore {
 
     fn age_save(&self, slot: Slot, mnemonic: &str) -> Result<()> {
         let pass = passphrase(true)?;
-        let recipient = age::scrypt::Recipient::new(secret(&pass));
-        let ct = age::encrypt(&recipient, mnemonic.as_bytes())
-            .map_err(|e| Error::Crypto(format!("age encrypt: {e}")))?;
+        let ct = age_encrypt(&pass, mnemonic)?;
         write_atomic(&self.age_path(slot), &ct)
     }
 
@@ -1007,12 +1005,7 @@ impl IdentityStore {
         let ct = std::fs::read(self.age_path(slot))
             .map_err(|e| io(&format!("read {}", slot.age_name()), e))?;
         let pass = passphrase(false)?;
-        let identity = age::scrypt::Identity::new(secret(&pass));
-        let pt = age::decrypt(&identity, &ct)
-            .map_err(|e| Error::Crypto(format!("age decrypt (wrong passphrase?): {e}")))?;
-        String::from_utf8(pt)
-            .map(Zeroizing::new)
-            .map_err(|_| Error::Crypto("stored identity is not valid UTF-8".into()))
+        age_decrypt(&pass, &ct)
     }
 
     /// Only a missing file means "no backend recorded".
@@ -1381,6 +1374,23 @@ fn passphrase(confirm: bool) -> Result<Zeroizing<String>> {
 
 fn secret(p: &Zeroizing<String>) -> age::secrecy::SecretString {
     age::secrecy::SecretString::from(p.as_str().to_owned())
+}
+
+/// Encrypt a mnemonic for an age file.
+fn age_encrypt(pass: &Zeroizing<String>, mnemonic: &str) -> Result<Vec<u8>> {
+    let recipient = age::scrypt::Recipient::new(secret(pass));
+    age::encrypt(&recipient, mnemonic.as_bytes())
+        .map_err(|e| Error::Crypto(format!("age encrypt: {e}")))
+}
+
+/// Decrypt the bytes of an age file.
+fn age_decrypt(pass: &Zeroizing<String>, ct: &[u8]) -> Result<Zeroizing<String>> {
+    let identity = age::scrypt::Identity::new(secret(pass));
+    let pt = age::decrypt(&identity, ct)
+        .map_err(|e| Error::Crypto(format!("age decrypt (wrong passphrase?): {e}")))?;
+    String::from_utf8(pt)
+        .map(Zeroizing::new)
+        .map_err(|_| Error::Crypto("stored identity is not valid UTF-8".into()))
 }
 
 fn io(ctx: &str, e: std::io::Error) -> Error {
@@ -2399,6 +2409,72 @@ mod tests {
             assert!(s.kr.get(&s.account(Slot::Device)).is_some());
             let _ = std::fs::remove_dir_all(&s.dir);
         }
+    }
+
+    // --- age file format ----------------------------------------------------
+
+    /// An age file written by age 0.11.5 the way `age_save` writes it, but
+    /// with work factor 10. Never regenerate it: stores in use hold such files.
+    const AGE_0_11_FIXTURE_HEX: &str = concat!(
+        "6167652d656e6372797074696f6e2e6f72672f76310a2d3e2073637279707420",
+        "5078425a4b3966382f3479714c437234397547632b772031300a734d7839626b",
+        "5946416b696b6c34426b4146534f524f714e5962416b2b7a392f3261796e704f",
+        "6f6579724d0a2d2d2d20744f492f2b57642f55302b6c2b7842684c544a334175",
+        "4d6141676d766b3068477a6c6c6e4179412b494d490a2de5cb678f0bd9e62c23",
+        "d6e56e30666d67329d2f0300dfaed66b055e8e6d98092c04edad23c9ecf10ae0",
+        "43fa12c238ee1f6ade2fa03ef273e1e8aa5e2ca8f8be3277a78e9faceb72a666",
+        "93beda4510d5ce2c42eb85b5d7e0a548bfd67d6b8f486daa640beff5f839fc5e",
+        "df6bf68ad418338d06b30df2eb97e32c69f349",
+    );
+    const AGE_0_11_FIXTURE_SHA256: &str =
+        "63e0b38c4a2c94135a3be6f5a8aa80b23c29cb4c78582e7a3723e983022b3a0b";
+    const AGE_FIXTURE_PASSPHRASE: &str = "lattice fixture passphrase";
+    const AGE_FIXTURE_PLAINTEXT: &str = "abandon abandon abandon abandon abandon abandon \
+                                         abandon abandon abandon abandon abandon about";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        assert_eq!(s.len() % 2, 0, "odd hex length");
+        s.as_bytes()
+            .chunks(2)
+            .map(|c| (hex_val(c[0]).unwrap() << 4) | hex_val(c[1]).unwrap())
+            .collect()
+    }
+
+    fn zeroizing(s: &str) -> Zeroizing<String> {
+        Zeroizing::new(s.to_string())
+    }
+
+    #[test]
+    fn age_0_11_file_still_opens() {
+        use sha2::{Digest, Sha256};
+        let file = unhex(AGE_0_11_FIXTURE_HEX);
+        assert_eq!(file.len(), 275);
+        assert_eq!(
+            Sha256::digest(&file).as_slice(),
+            unhex(AGE_0_11_FIXTURE_SHA256)
+        );
+        let phrase = age_decrypt(&zeroizing(AGE_FIXTURE_PASSPHRASE), &file).unwrap();
+        assert_eq!(phrase.as_str(), AGE_FIXTURE_PLAINTEXT);
+    }
+
+    #[test]
+    fn age_0_11_file_rejects_a_wrong_passphrase() {
+        let file = unhex(AGE_0_11_FIXTURE_HEX);
+        match age_decrypt(&zeroizing("not the fixture passphrase"), &file) {
+            Err(Error::Crypto(m)) => {
+                assert!(m.starts_with("age decrypt (wrong passphrase?): "), "{m}")
+            }
+            other => panic!("expected a crypto error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn age_encrypt_then_decrypt_round_trips() {
+        let pass = zeroizing(AGE_FIXTURE_PASSPHRASE);
+        let ct = age_encrypt(&pass, AGE_FIXTURE_PLAINTEXT).unwrap();
+        assert!(ct.starts_with(b"age-encryption.org/v1\n"));
+        let back = age_decrypt(&pass, &ct).unwrap();
+        assert_eq!(back.as_str(), AGE_FIXTURE_PLAINTEXT);
     }
 
     #[test]

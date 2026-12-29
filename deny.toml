@@ -15,6 +15,16 @@ ignore = [
     "RUSTSEC-2026-0371",  # zbus_names unmaintained (transitive; keyring -> secret-service -> zbus, Linux)
     "RUSTSEC-2026-0372",  # zvariant_derive unmaintained (transitive; keyring -> secret-service -> zbus, Linux)
     "RUSTSEC-2026-0620",  # curve25519-dalek 4.x only (ed25519-dalek/x25519-dalek 2.x): AVX-512 backend is nightly-only, Lattice builds on stable; a test keeps 5.x at 5.1.0+
+    # heapless 0.7.17 via postcard 1.2.0 (iroh-relay). Remove these when postcard moves to heapless >= 0.9.4.
+    "RUSTSEC-2026-0574",  # heapless 0.7 unsound (transitive: iroh-relay and lattice-transport -> postcard; APIs not used)
+    "RUSTSEC-2026-0575",  # heapless 0.7 unsound (transitive: iroh-relay and lattice-transport -> postcard; APIs not used)
+    "RUSTSEC-2026-0576",  # heapless 0.7 unsound (transitive: iroh-relay and lattice-transport -> postcard; APIs not used)
+    "RUSTSEC-2026-0577",  # heapless 0.7 unsound (transitive: iroh-relay and lattice-transport -> postcard; APIs not used)
+    "RUSTSEC-2026-0578",  # heapless 0.7 unsound (transitive: iroh-relay and lattice-transport -> postcard; APIs not used)
+    "RUSTSEC-2026-0579",  # heapless 0.7 unsound (transitive: iroh-relay and lattice-transport -> postcard; APIs not used)
+    "RUSTSEC-2026-0580",  # heapless 0.7 unsound (transitive: iroh-relay and lattice-transport -> postcard; APIs not used)
+    "RUSTSEC-2026-0581",  # heapless 0.7 unsound (transitive: iroh-relay and lattice-transport -> postcard; APIs not used)
+    "RUSTSEC-2026-0582",  # heapless 0.7 unsound (transitive: iroh-relay and lattice-transport -> postcard; APIs not used)
 ]
 
 [bans]
