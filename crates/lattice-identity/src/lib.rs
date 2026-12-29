@@ -430,7 +430,7 @@ pub fn pq_encapsulate_to(ek_bytes: &[u8]) -> Result<(Vec<u8>, Zeroizing<[u8; 32]
     let ek = EncapsulationKey::<MlKem768>::new(&key)
         .map_err(|_| Error::Crypto("invalid ML-KEM encapsulation key".into()))?;
     let mut m = [0u8; 32];
-    getrandom::getrandom(&mut m).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
+    getrandom::fill(&mut m).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
     let mm = MlKemB32::try_from(&m[..]).map_err(|_| Error::Crypto("kem coin".into()))?;
     m.zeroize();
     let (ct, ss) = ek.encapsulate_deterministic(&mm);
@@ -459,7 +459,7 @@ impl EphemeralKem {
     /// Generate a fresh keypair from a random 64-byte seed (zeroized after use).
     pub fn generate() -> Result<Self> {
         let mut b = [0u8; 64];
-        getrandom::getrandom(&mut b).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
+        getrandom::fill(&mut b).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
         let mut s = MlKemSeed::default();
         s.copy_from_slice(&b);
         b.zeroize();
@@ -1418,6 +1418,16 @@ mod tests {
         let a = EphemeralKem::generate().unwrap();
         let b = EphemeralKem::generate().unwrap();
         assert_ne!(a.encapsulation_key_bytes(), b.encapsulation_key_bytes());
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn ephemeral_kem_generate_twice_gives_distinct_keys() {
+        let a = EphemeralKem::generate().unwrap().encapsulation_key_bytes();
+        let b = EphemeralKem::generate().unwrap().encapsulation_key_bytes();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 1184);
+        assert_eq!(b.len(), 1184);
     }
 
     #[cfg(feature = "pq")]

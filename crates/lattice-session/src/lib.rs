@@ -805,7 +805,7 @@ fn dh(secret: &XStaticSecret, their_public: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 
 fn gen_ratchet_key() -> Result<(XStaticSecret, [u8; 32])> {
     let mut b = [0u8; 32];
-    getrandom::getrandom(&mut b).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
+    getrandom::fill(&mut b).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
     let s = XStaticSecret::from(b);
     b.zeroize();
     let p = XPublicKey::from(&s).to_bytes();
@@ -815,7 +815,7 @@ fn gen_ratchet_key() -> Result<(XStaticSecret, [u8; 32])> {
 /// 32 fresh random bytes for a resume nonce.
 pub fn resume_nonce() -> Result<[u8; 32]> {
     let mut n = [0u8; 32];
-    getrandom::getrandom(&mut n).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
+    getrandom::fill(&mut n).map_err(|e| Error::Crypto(format!("rng: {e}")))?;
     Ok(n)
 }
 
@@ -1220,6 +1220,15 @@ mod tests {
     fn resume_nonce_is_random() {
         let (x, y) = (resume_nonce().unwrap(), resume_nonce().unwrap());
         assert_ne!(x, y);
+    }
+
+    #[test]
+    fn resume_nonce_twice_differs_and_nonzero() {
+        let x = resume_nonce().unwrap();
+        let y = resume_nonce().unwrap();
+        assert_ne!(x, y);
+        assert_ne!(x, [0u8; 32]);
+        assert_ne!(y, [0u8; 32]);
     }
 
     #[test]

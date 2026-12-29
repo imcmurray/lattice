@@ -2219,7 +2219,7 @@ dependencies = [
  "bip39",
  "blake3",
  "ed25519-dalek 2.2.0",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "hkdf 0.13.0",
  "keyring",
  "lattice-core",
@@ -2247,7 +2247,7 @@ name = "lattice-session"
 version = "0.1.0"
 dependencies = [
  "chacha20poly1305",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "lattice-core",
