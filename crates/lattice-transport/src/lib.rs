@@ -20,8 +20,9 @@ use tokio::sync::Mutex as AsyncMutex;
 mod quic;
 #[cfg(feature = "iroh")]
 pub use quic::{
-    read_frame, write_frame, ConnHandle, IrohConn, IrohTransport, LinkInfo, RecvStream, SendStream,
-    ALPN,
+    encode_ticket, parse_ticket, read_frame, write_frame, ConnHandle, IncomingConn, IncomingSource,
+    IrohConn, IrohEndpointId, IrohTransport, LinkInfo, ParsedTicket, RecvStream, SendStream,
+    TicketAddr, ALPN, COMPACT_TICKET_MAX_LEN, CONNECT_TIMEOUT, MAX_TICKET_LEN, TICKET_VERSION,
 };
 
 type Inbox = mpsc::UnboundedSender<(PeerId, MemoryConn)>;
@@ -100,9 +101,10 @@ impl MemoryTransport {
 }
 
 impl Transport for MemoryTransport {
+    type Addr = PeerId;
     type Conn = MemoryConn;
 
-    async fn connect(&self, peer: &PeerId) -> Result<MemoryConn> {
+    async fn connect(&self, peer: &Self::Addr) -> Result<MemoryConn> {
         let inbox = self.inbox_of(peer)?;
         let (mine, theirs) = MemoryConn::pair();
         inbox
@@ -111,7 +113,7 @@ impl Transport for MemoryTransport {
         Ok(mine)
     }
 
-    async fn accept(&self) -> Result<(PeerId, MemoryConn)> {
+    async fn accept(&self) -> Result<(Self::Addr, MemoryConn)> {
         self.incoming
             .lock()
             .await
@@ -124,7 +126,7 @@ impl Transport for MemoryTransport {
         Ok(()) // registration is implicit via `endpoint`
     }
 
-    async fn lookup(&self, _topic: &Topic) -> Result<Vec<PeerId>> {
+    async fn lookup(&self, _topic: &Topic) -> Result<Vec<Self::Addr>> {
         Ok(self.net.listeners.lock().unwrap().keys().cloned().collect())
     }
 }

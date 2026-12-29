@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Weekly supply-chain check (Mondays): new advisories appear without a commit.
+  schedule:
+    - cron: "23 5 * * 1"
 
 # Least privilege: CI only needs to read the repo.
 permissions:
@@ -16,6 +19,7 @@ env:
 jobs:
   check:
     name: fmt · clippy · test
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -23,18 +27,31 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
       - name: rustfmt
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
         run: cargo test --workspace
+      - name: clippy (identity+storage)
+        run: cargo clippy -p lattice-identity --features storage --all-targets -- -D warnings
+      - name: test (identity+storage)
+        run: cargo test -p lattice-identity --features storage
+      - name: clippy (identity, no pq)
+        run: cargo clippy -p lattice-identity --no-default-features --all-targets -- -D warnings
+      - name: test (identity, no pq)
+        run: cargo test -p lattice-identity --no-default-features
+      - name: clippy (transport+iroh)
+        run: cargo clippy -p lattice-transport --features iroh --all-targets -- -D warnings
+      - name: test (transport+iroh)
+        run: cargo test -p lattice-transport --features iroh
 
   # Catch platform breakage in the framework itself, on the same targets the
   # clients build for. Mirrors the clients' `lattice` + iroh feature.
   cross-build:
     name: build (${{ matrix.os }})
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +62,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
       - run: cargo build -p lattice --features iroh
 
   # Enforce the deny.toml that already lives in the repo: advisories (RUSTSEC),
@@ -58,7 +75,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
       - name: install cargo-deny
         run: cargo install cargo-deny --locked
       - name: cargo deny check
